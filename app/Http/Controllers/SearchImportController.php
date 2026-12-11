@@ -160,6 +160,28 @@ final class SearchImportController extends Controller
         }
 
         $filename = 'errores_'.$preview->datasetCode.'_'.now('America/Lima')->format('Ymd_His').'.csv';
+        $precomputedCsv = $previews->errorsCsvPath($preview);
+
+        if ($precomputedCsv !== null) {
+            return response()->streamDownload(
+                function () use ($precomputedCsv): void {
+                    $in = fopen($precomputedCsv, 'rb');
+                    if ($in === false) {
+                        return;
+                    }
+                    try {
+                        fpassthru($in);
+                    } finally {
+                        fclose($in);
+                    }
+                },
+                $filename,
+                [
+                    'Content-Type' => 'text/csv; charset=UTF-8',
+                    'X-Content-Type-Options' => 'nosniff',
+                ],
+            );
+        }
 
         return response()->streamDownload(
             function () use ($previews, $preview): void {

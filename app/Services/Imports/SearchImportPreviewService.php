@@ -241,25 +241,62 @@ final class SearchImportPreviewService
             $definition = $this->definitions->resolve($dataset);
             $path = $this->files->disk()->path((string) $record->stored_path);
             $limit = (int) config('imports.search.preview_rows', 20);
+            $errorLimit = (int) config('imports.search.preview_error_limit', 100);
             $runner = $this->runner ?? app(EtlProcessRunner::class);
-            $result = $runner->runPreview($path, (string) $record->extension, $limit);
-            $suggested = $definition->suggest($result['headers']);
+
+            $updateData = [
+                'status' => self::STATUS_READY,
+                'error_message' => null,
+                'updated_at' => now('UTC')->format('Y-m-d H:i:s'),
+            ];
+
+            if ($definition->requiresFullPreviewAnalysis()) {
+                $expectedMapping = $definition->suggest($definition->expectedHeaders());
+                $errorsRelative = "search-previews/{$record->user_id}/{$token}.errors.csv";
+                $errorsAbsolute = $this->files->disk()->path($errorsRelative);
+                $result = $runner->runAnalyzePreview(
+                    $path,
+                    (string) $record->extension,
+                    $dataset->value,
+                    $expectedMapping,
+                    $limit,
+                    $errorLimit,
+                    $errorsAbsolute,
+                );
+                $suggested = $definition->suggest($result['headers']);
+                $updateData['headers_json'] = json_encode($result['headers'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+                $updateData['rows_json'] = json_encode($result['rows'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+                $updateData['suggested_mapping_json'] = json_encode($suggested, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+                $updateData['sample_row_count'] = $result['sample_row_count'];
+                $updateData['empty_rows_skipped'] = $result['empty_rows_skipped'];
+                $updateData['truncated'] = $result['truncated'];
+                $updateData['duration_seconds'] = $result['duration_seconds'];
+
+                if ($result['errors_csv_written']) {
+                    ($this->fileAccess ?? app(ImportFileAccessService::class))->prepare($errorsRelative);
+                }
+
+                if ($this->asyncAnalysisColumnsExist($connection)) {
+                    $updateData['analysis_json'] = json_encode($result['analysis']->toArray(), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+                    $updateData['analysis_mapping_hash'] = $this->mappingHash($expectedMapping);
+                    $updateData['errors_csv_path'] = $result['errors_csv_written'] ? $errorsRelative : null;
+                }
+            } else {
+                $result = $runner->runPreview($path, (string) $record->extension, $limit);
+                $suggested = $definition->suggest($result['headers']);
+                $updateData['headers_json'] = json_encode($result['headers'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+                $updateData['rows_json'] = json_encode($result['rows'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+                $updateData['suggested_mapping_json'] = json_encode($suggested, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+                $updateData['sample_row_count'] = $result['sample_row_count'];
+                $updateData['empty_rows_skipped'] = $result['empty_rows_skipped'];
+                $updateData['truncated'] = $result['truncated'];
+                $updateData['duration_seconds'] = $result['duration_seconds'];
+            }
 
             $connection->table('search_import_previews')
                 ->where('token', $token)
                 ->where('status', self::STATUS_PROCESSING)
-                ->update([
-                    'status' => self::STATUS_READY,
-                    'headers_json' => json_encode($result['headers'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
-                    'rows_json' => json_encode($result['rows'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
-                    'suggested_mapping_json' => json_encode($suggested, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
-                    'sample_row_count' => $result['sample_row_count'],
-                    'empty_rows_skipped' => $result['empty_rows_skipped'],
-                    'truncated' => $result['truncated'],
-                    'duration_seconds' => $result['duration_seconds'],
-                    'error_message' => null,
-                    'updated_at' => now('UTC')->format('Y-m-d H:i:s'),
-                ]);
+                ->update($updateData);
         } catch (Throwable $exception) {
             $message = $exception instanceof InvalidImportFile
                 ? $exception->getMessage()
@@ -301,7 +338,8 @@ final class SearchImportPreviewService
     /** @param array<string, string> $mapping */
     public function analyze(SearchImportPreview $preview, array $mapping): ?SearchImportPreviewAnalysis
     {
-        $definition = $this->definitions->resolve(DatasetCode::from($preview->datasetCode));
+        $dataset = DatasetCode::from($preview->datasetCode);
+        $definition = $this->definitions->resolve($dataset);
         if (! $definition->requiresFullPreviewAnalysis()) {
             return null;
         }
@@ -310,14 +348,63 @@ final class SearchImportPreviewService
             return $preview->analysis;
         }
 
+        if ($preview->etlEngine === EtlEngineResolver::ENGINE_RUST) {
+            $path = $this->files->disk()->path($preview->storedPath);
+            $limit = (int) config('imports.search.preview_rows', 20);
+            $errorLimit = (int) config('imports.search.preview_error_limit', 100);
+            $errorsRelative = "search-previews/{$preview->userId}/{$preview->token}.errors.csv";
+            $errorsAbsolute = $this->files->disk()->path($errorsRelative);
+            $runner = $this->runner ?? app(EtlProcessRunner::class);
+            $result = $runner->runAnalyzePreview(
+                $path,
+                $preview->metadata->extension,
+                $dataset->value,
+                $mapping,
+                $limit,
+                $errorLimit,
+                $errorsAbsolute,
+            );
+
+            $connection = $this->controlConnection();
+            if ($this->asyncTableExists($connection) && $this->asyncAnalysisColumnsExist($connection)) {
+                $connection->table('search_import_previews')
+                    ->where('token', $preview->token)
+                    ->update([
+                        'analysis_json' => json_encode($result['analysis']->toArray(), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                        'analysis_mapping_hash' => $this->mappingHash($mapping),
+                        'errors_csv_path' => $result['errors_csv_written'] ? $errorsRelative : null,
+                        'updated_at' => now('UTC')->format('Y-m-d H:i:s'),
+                    ]);
+            }
+
+            return $result['analysis'];
+        }
+
         return $this->readPreview($preview, $mapping)['analysis'] ?? null;
+    }
+
+    public function errorsCsvPath(SearchImportPreview $preview): ?string
+    {
+        $record = $this->findAsyncRecord($preview->token);
+        if ($record === null || ! isset($record->errors_csv_path) || ! is_string($record->errors_csv_path) || $record->errors_csv_path === '') {
+            return null;
+        }
+
+        $absolute = $this->files->disk()->path($record->errors_csv_path);
+
+        return is_file($absolute) && is_readable($absolute) ? $absolute : null;
     }
 
     public function forget(SearchImportPreview $preview, bool $deleteFile = true): void
     {
         $this->session->forget(self::SESSION_PREFIX.$preview->token);
         $connection = $this->controlConnection();
+        $errorsCsv = null;
         if ($this->asyncTableExists($connection)) {
+            $record = $connection->table('search_import_previews')->where('token', $preview->token)->first();
+            if ($record !== null && isset($record->errors_csv_path) && is_string($record->errors_csv_path)) {
+                $errorsCsv = $record->errors_csv_path;
+            }
             $connection->table('search_import_previews')
                 ->where('token', $preview->token)
                 ->update([
@@ -327,6 +414,9 @@ final class SearchImportPreviewService
         }
         if ($deleteFile) {
             $this->files->delete($preview->storedPath);
+        }
+        if ($errorsCsv !== null && $errorsCsv !== '') {
+            $this->files->delete($errorsCsv);
         }
     }
 
@@ -369,10 +459,6 @@ final class SearchImportPreviewService
 
     private function shouldUseAsyncRustPreview(DatasetCode $dataset): bool
     {
-        if ($dataset !== DatasetCode::Personas) {
-            return false;
-        }
-
         $engines = $this->engines ?? new EtlEngineResolver;
         if (! $engines->usesRustForDataset($dataset)) {
             return false;
@@ -469,6 +555,9 @@ final class SearchImportPreviewService
         if (isset($record->stored_path) && is_string($record->stored_path) && $record->stored_path !== '') {
             $this->files->delete($record->stored_path);
         }
+        if (isset($record->errors_csv_path) && is_string($record->errors_csv_path) && $record->errors_csv_path !== '') {
+            $this->files->delete($record->errors_csv_path);
+        }
     }
 
     private function hydrateAsyncPreview(object $record): SearchImportPreview
@@ -476,6 +565,9 @@ final class SearchImportPreviewService
         $headers = is_string($record->headers_json) ? json_decode($record->headers_json, true) : [];
         $rows = is_string($record->rows_json) ? json_decode($record->rows_json, true) : [];
         $suggested = is_string($record->suggested_mapping_json) ? json_decode($record->suggested_mapping_json, true) : [];
+        $analysisData = isset($record->analysis_json) && is_string($record->analysis_json)
+            ? json_decode($record->analysis_json, true)
+            : null;
 
         return new SearchImportPreview(
             token: (string) $record->token,
@@ -496,9 +588,26 @@ final class SearchImportPreviewService
             rows: is_array($rows) ? array_values($rows) : [],
             suggestedMapping: is_array($suggested) ? $suggested : [],
             expiresAt: (string) $record->expires_at,
-            analysis: null,
+            analysis: is_array($analysisData) ? SearchImportPreviewAnalysis::fromArray($analysisData) : null,
             etlEngine: EtlEngineResolver::ENGINE_RUST,
         );
+    }
+
+    private function asyncAnalysisColumnsExist(ConnectionInterface $connection): bool
+    {
+        try {
+            return Schema::connection($connection->getName())->hasColumn('search_import_previews', 'analysis_json');
+        } catch (Throwable) {
+            return false;
+        }
+    }
+
+    /** @param array<string, string> $mapping */
+    private function mappingHash(array $mapping): string
+    {
+        ksort($mapping);
+
+        return hash('sha256', json_encode($mapping, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
     }
 
     private function controlConnection(): ConnectionInterface

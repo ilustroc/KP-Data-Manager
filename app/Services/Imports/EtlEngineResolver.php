@@ -22,14 +22,36 @@ final class EtlEngineResolver
         self::ENGINE_RUST,
     ];
 
+    /**
+     * @var list<string>
+     */
+    public const RUST_SUPPORTED_SEARCH_DATASETS = [
+        'PERSONAS',
+        'TELEFONOS',
+        'CORREOS',
+        'DIRECCIONES',
+        'FAMILIA',
+        'VEHICULOS',
+        'PROPIEDADES',
+        'SBS_RESUMEN',
+        'SBS_DETALLE',
+        'LABORAL_ESSALUD',
+    ];
+
     public function forDataset(DatasetCode|string|null $dataset): string
     {
         $code = $dataset instanceof DatasetCode ? $dataset->value : strtoupper(trim((string) $dataset));
+        if (! in_array($code, self::RUST_SUPPORTED_SEARCH_DATASETS, true)) {
+            return self::ENGINE_PYTHON;
+        }
+
         if ($code === DatasetCode::Personas->value && $this->isRustPersonasEnabled()) {
             return self::ENGINE_RUST;
         }
 
-        return self::ENGINE_PYTHON;
+        $configured = strtolower(trim((string) config("etl.engines.{$code}", self::ENGINE_PYTHON)));
+
+        return $configured === self::ENGINE_RUST ? self::ENGINE_RUST : self::ENGINE_PYTHON;
     }
 
     public function usesRustForDataset(DatasetCode|string|null $dataset): bool
@@ -43,8 +65,8 @@ final class EtlEngineResolver
      * Rules:
      * - Never depends on the current feature flag for already-registered batches.
      * - Historical batches with etl_engine = NULL resolve to 'python'.
-     * - Batches persisted with 'rust' keep 'rust' even if ETL_RUST_PERSONAS_ENABLED is later disabled.
-     * - Batches persisted with 'python' keep 'python' even if ETL_RUST_PERSONAS_ENABLED is later enabled.
+     * - Batches persisted with 'rust' keep 'rust' even if feature flags are later disabled.
+     * - Batches persisted with 'python' keep 'python' even if feature flags are later enabled.
      * - Database errors, missing batches, or unrecognized engine values abort execution (never fall back to Python).
      */
     public function forBatch(int $batchId): string

@@ -1,6 +1,15 @@
 <?php
 
 $rustPersonasEnabled = filter_var(env('ETL_RUST_PERSONAS_ENABLED', false), FILTER_VALIDATE_BOOL);
+$rustTelefonosEnabled = filter_var(env('ETL_RUST_TELEFONOS_ENABLED', false), FILTER_VALIDATE_BOOL);
+$rustCorreosEnabled = filter_var(env('ETL_RUST_CORREOS_ENABLED', false), FILTER_VALIDATE_BOOL);
+$rustDireccionesEnabled = filter_var(env('ETL_RUST_DIRECCIONES_ENABLED', false), FILTER_VALIDATE_BOOL);
+$rustFamiliaEnabled = filter_var(env('ETL_RUST_FAMILIA_ENABLED', false), FILTER_VALIDATE_BOOL);
+$rustVehiculosEnabled = filter_var(env('ETL_RUST_VEHICULOS_ENABLED', false), FILTER_VALIDATE_BOOL);
+$rustPropiedadesEnabled = filter_var(env('ETL_RUST_PROPIEDADES_ENABLED', false), FILTER_VALIDATE_BOOL);
+$rustSbsResumenEnabled = filter_var(env('ETL_RUST_SBS_RESUMEN_ENABLED', false), FILTER_VALIDATE_BOOL);
+$rustSbsDetalleEnabled = filter_var(env('ETL_RUST_SBS_DETALLE_ENABLED', false), FILTER_VALIDATE_BOOL);
+$rustLaboralEssaludEnabled = filter_var(env('ETL_RUST_LABORAL_ESSALUD_ENABLED', false), FILTER_VALIDATE_BOOL);
 
 return [
     'enabled' => filter_var(env('ETL_ENABLED', false), FILTER_VALIDATE_BOOL),
@@ -14,14 +23,14 @@ return [
     'queue' => env('ETL_QUEUE', 'etl'),
     'engines' => [
         'PERSONAS' => $rustPersonasEnabled ? 'rust' : 'python',
-        'TELEFONOS' => 'python',
-        'CORREOS' => 'python',
-        'DIRECCIONES' => 'python',
-        'FAMILIA' => 'python',
-        'VEHICULOS' => 'python',
-        'PROPIEDADES' => 'python',
-        'SBS_RESUMEN' => 'python',
-        'SBS_DETALLE' => 'python',
-        'LABORAL_ESSALUD' => 'python',
+        'TELEFONOS' => $rustTelefonosEnabled ? 'rust' : 'python',
+        'CORREOS' => $rustCorreosEnabled ? 'rust' : 'python',
+        'DIRECCIONES' => $rustDireccionesEnabled ? 'rust' : 'python',
+        'FAMILIA' => $rustFamiliaEnabled ? 'rust' : 'python',
+        'VEHICULOS' => $rustVehiculosEnabled ? 'rust' : 'python',
+        'PROPIEDADES' => $rustPropiedadesEnabled ? 'rust' : 'python',
+        'SBS_RESUMEN' => $rustSbsResumenEnabled ? 'rust' : 'python',
+        'SBS_DETALLE' => $rustSbsDetalleEnabled ? 'rust' : 'python',
+        'LABORAL_ESSALUD' => $rustLaboralEssaludEnabled ? 'rust' : 'python',
     ],
 ];
