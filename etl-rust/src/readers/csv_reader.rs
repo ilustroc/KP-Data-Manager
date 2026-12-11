@@ -183,12 +183,11 @@ where
         if !read_ok {
             break;
         }
-        let pos_line = rdr.position().line();
-        line_num = if pos_line > line_num {
-            pos_line
-        } else {
-            line_num + 1
-        };
+        let internal_newlines: u64 = record
+            .iter()
+            .map(|field| field.bytes().filter(|&b| b == b'\n').count() as u64)
+            .sum();
+        line_num += 1 + internal_newlines;
 
         let cells: Vec<CellValue> = (0..headers.len())
             .map(|i| CellValue::from_str_opt(record.get(i).map(|s| s.to_string())))
