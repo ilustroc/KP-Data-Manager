@@ -1,0 +1,158 @@
+[
+  {
+    "rows": 50000,
+    "format": "csv",
+    "size_mb": 5.57,
+    "rust_preview": {
+      "seconds": 0.0518,
+      "internal_seconds": 0.016915,
+      "rows": 20,
+      "truncated": true
+    },
+    "rust_validate": {
+      "seconds": 0.6569,
+      "rows": 50000,
+      "rows_per_sec": 76113.4
+    },
+    "php_preview": {
+      "seconds": 1.3029,
+      "rows": 20,
+      "total_scanned": 50000,
+      "peak_mb": 48
+    },
+    "python_validate": {
+      "seconds": 12.7622,
+      "rows": 50000,
+      "rows_per_sec": 3917.8
+    }
+  },
+  {
+    "rows": 50000,
+    "format": "xlsx",
+    "size_mb": 3.1,
+    "rust_preview": {
+      "seconds": 0.055,
+      "internal_seconds": 0.022641,
+      "rows": 20,
+      "truncated": true
+    },
+    "rust_validate": {
+      "seconds": 1.4735,
+      "rows": 50000,
+      "rows_per_sec": 33932.0
+    },
+    "php_preview": {
+      "seconds": 22.1195,
+      "rows": 20,
+      "total_scanned": 50000,
+      "peak_mb": 48
+    },
+    "python_validate": {
+      "seconds": 36.9049,
+      "rows": 50000,
+      "rows_per_sec": 1354.8
+    }
+  },
+  {
+    "rows": 232000,
+    "format": "csv",
+    "size_mb": 26.01,
+    "rust_preview": {
+      "seconds": 0.0527,
+      "internal_seconds": 0.017479,
+      "rows": 20,
+      "truncated": true
+    },
+    "rust_validate": {
+      "seconds": 2.7158,
+      "rows": 232000,
+      "rows_per_sec": 85427.5
+    },
+    "php_preview": {
+      "seconds": 6.9529,
+      "rows": 20,
+      "total_scanned": 232000,
+      "peak_mb": 48
+    },
+    "python_validate": {
+      "seconds": 38.6603,
+      "rows": 232000,
+      "rows_per_sec": 6001.0
+    }
+  },
+  {
+    "rows": 232000,
+    "format": "xlsx",
+    "size_mb": 14.46,
+    "rust_preview": {
+      "seconds": 0.042,
+      "internal_seconds": 0.018487,
+      "rows": 20,
+      "truncated": true
+    },
+    "rust_validate": {
+      "seconds": 5.8471,
+      "rows": 232000,
+      "rows_per_sec": 39677.9
+    },
+    "php_preview": {
+      "seconds": 62.8683,
+      "rows": 20,
+      "total_scanned": 232000,
+      "peak_mb": 48
+    },
+    "python_validate": {
+      "seconds": 122.7412,
+      "rows": 232000,
+      "rows_per_sec": 1890.2
+    }
+  },
+  {
+    "rows": 500000,
+    "format": "csv",
+    "size_mb": 56.18,
+    "rust_preview": {
+      "seconds": 0.0376,
+      "internal_seconds": 0.011333,
+      "rows": 20,
+      "truncated": true
+    },
+    "rust_validate": {
+      "seconds": 5.2799,
+      "rows": 500000,
+      "rows_per_sec": 94698.0
+    }
+  },
+  {
+    "rows": 500000,
+    "format": "xlsx",
+    "size_mb": 31.2,
+    "rust_preview": {
+      "seconds": 0.0336,
+      "internal_seconds": 0.013951,
+      "rows": 20,
+      "truncated": true
+    },
+    "rust_validate": {
+      "seconds": 13.0344,
+      "rows": 500000,
+      "rows_per_sec": 38360.1
+    }
+  },
+  {
+    "rows": 1000000,
+    "format": "csv",
+    "size_mb": 112.46,
+    "rust_preview": {
+      "seconds": 0.0344,
+      "internal_seconds": 0.010592,
+      "rows": 20,
+      "truncated": true
+    },
+    "rust_validate": {
+      "seconds": 11.4113,
+      "rows": 1000000,
+      "rows_per_sec": 87632.6
+    }
+  }
+]

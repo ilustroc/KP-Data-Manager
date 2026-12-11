@@ -2,11 +2,15 @@
 
 namespace Tests\Unit\Services\Imports;
 
+use App\Services\Imports\EtlEngineResolver;
 use App\Services\Imports\EtlProcessRunner;
 use App\Services\Imports\EtlProcessStartFailed;
+use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Process\PendingProcess;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Process;
+use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
 
 class EtlProcessRunnerTest extends TestCase
@@ -20,7 +24,26 @@ class EtlProcessRunnerTest extends TestCase
             'etl.python_binary' => PHP_BINARY,
             'etl.workdir' => base_path('etl'),
             'etl.process_timeout_seconds' => 3600,
+            'imports.connection' => 'sqlite',
+            'imports.table' => 'import_batch',
         ]);
+
+        Schema::connection('sqlite')->dropIfExists('import_batch');
+        Schema::connection('sqlite')->create('import_batch', function (Blueprint $table): void {
+            $table->id('batch_id');
+            $table->string('tipo', 50)->default('PAGOS');
+            $table->string('dataset_code', 50)->nullable();
+            $table->string('etl_engine', 16)->nullable();
+        });
+
+        foreach ([123, 456, 789] as $id) {
+            DB::connection('sqlite')->table('import_batch')->insert([
+                'batch_id' => $id,
+                'tipo' => 'PAGOS',
+                'dataset_code' => null,
+                'etl_engine' => EtlEngineResolver::ENGINE_PYTHON,
+            ]);
+        }
     }
 
     public function test_runner_uses_configured_binary_workdir_and_separate_arguments(): void

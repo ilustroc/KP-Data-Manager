@@ -23,6 +23,7 @@ final readonly class SearchImportPreview
         public array $suggestedMapping,
         public string $expiresAt,
         public ?SearchImportPreviewAnalysis $analysis = null,
+        public string $etlEngine = EtlEngineResolver::ENGINE_PYTHON,
     ) {}
 
     /** @return array<string, mixed> */
@@ -48,6 +49,7 @@ final readonly class SearchImportPreview
             'suggested_mapping' => $this->suggestedMapping,
             'expires_at' => $this->expiresAt,
             'analysis' => $this->analysis?->toArray(),
+            'etl_engine' => $this->etlEngine,
         ];
     }
 
@@ -78,6 +80,9 @@ final readonly class SearchImportPreview
             analysis: isset($values['analysis']) && is_array($values['analysis'])
                 ? SearchImportPreviewAnalysis::fromArray($values['analysis'])
                 : null,
+            etlEngine: isset($values['etl_engine']) && is_string($values['etl_engine'])
+                ? $values['etl_engine']
+                : EtlEngineResolver::ENGINE_PYTHON,
         );
     }
 }

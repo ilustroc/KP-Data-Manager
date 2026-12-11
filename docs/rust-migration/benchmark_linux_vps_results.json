@@ -1,0 +1,168 @@
+{
+  "reader_benchmarks": [
+    {
+      "rows": 232000,
+      "format": "csv",
+      "size_mb": 39.3,
+      "preview_seconds": 0.0068,
+      "preview_peak_rss_mb": 4.172,
+      "validate_seconds": 1.8701,
+      "validate_rows_per_sec": 124057.5,
+      "validate_peak_rss_mb": 30.059
+    },
+    {
+      "rows": 232000,
+      "format": "xlsx",
+      "size_mb": 13.57,
+      "preview_seconds": 0.0554,
+      "preview_peak_rss_mb": 4.527,
+      "validate_seconds": 2.6583,
+      "validate_rows_per_sec": 87273.8,
+      "validate_peak_rss_mb": 54.262
+    },
+    {
+      "rows": 500000,
+      "format": "csv",
+      "size_mb": 84.83,
+      "preview_seconds": 0.0098,
+      "preview_peak_rss_mb": 4.348,
+      "validate_seconds": 4.3557,
+      "validate_rows_per_sec": 114792.1,
+      "validate_peak_rss_mb": 55.598
+    },
+    {
+      "rows": 500000,
+      "format": "xlsx",
+      "size_mb": 28.93,
+      "preview_seconds": 0.0938,
+      "preview_peak_rss_mb": 4.641,
+      "validate_seconds": 5.8261,
+      "validate_rows_per_sec": 85820.7,
+      "validate_peak_rss_mb": 94.242
+    },
+    {
+      "rows": 1000000,
+      "format": "csv",
+      "size_mb": 169.76,
+      "preview_seconds": 0.0055,
+      "preview_peak_rss_mb": 4.27,
+      "validate_seconds": 7.3232,
+      "validate_rows_per_sec": 136552.3,
+      "validate_peak_rss_mb": 107.191
+    },
+    {
+      "rows": 1000000,
+      "format": "xlsx",
+      "size_mb": 57.58,
+      "preview_seconds": 0.1975,
+      "preview_peak_rss_mb": 4.547,
+      "validate_seconds": 12.1121,
+      "validate_rows_per_sec": 82562.1,
+      "validate_peak_rss_mb": 172.551
+    }
+  ],
+  "e2e_mysql_232k": {
+    "rows": 232000,
+    "format": "xlsx",
+    "size_mb": 13.57,
+    "total_wall_seconds": 51.1969,
+    "rows_per_second": 4531.5,
+    "peak_rss_mb": 49.871,
+    "bronze_count": 232000,
+    "silver_count": 232000,
+    "gold_count": 232000,
+    "batch_status": "COMPLETADO",
+    "phases": {
+      "parse_normalize": {
+        "duration_seconds": 3.60724,
+        "rows_processed": 232000,
+        "rows_per_second": 64315.092,
+        "peak_memory_mb": 49.871
+      },
+      "dedup_lookup": {
+        "duration_seconds": 2.816893,
+        "rows_processed": 232000,
+        "rows_per_second": 82360.241,
+        "peak_memory_mb": 49.871
+      },
+      "bronze_insert": {
+        "duration_seconds": 15.573551,
+        "rows_processed": 232000,
+        "rows_per_second": 14897.052,
+        "peak_memory_mb": 49.871
+      },
+      "bronze_id_lookup": {
+        "duration_seconds": 1.532036,
+        "rows_processed": 232000,
+        "rows_per_second": 151432.484,
+        "peak_memory_mb": 49.871
+      },
+      "silver_insert": {
+        "duration_seconds": 10.473895,
+        "rows_processed": 232000,
+        "rows_per_second": 22150.308,
+        "peak_memory_mb": 49.871
+      },
+      "scope_lookup": {
+        "duration_seconds": 2.699052,
+        "rows_processed": 232000,
+        "rows_per_second": 85956.098,
+        "peak_memory_mb": 49.871
+      },
+      "scope_insert": {
+        "duration_seconds": 4.332785,
+        "rows_processed": 232000,
+        "rows_per_second": 53545.236,
+        "peak_memory_mb": 49.871
+      },
+      "commit": {
+        "duration_seconds": 1.367728,
+        "rows_processed": 464000,
+        "rows_per_second": 339248.829,
+        "peak_memory_mb": 49.871
+      },
+      "gold_source_validation": {
+        "duration_seconds": 0.008309,
+        "rows_processed": 0,
+        "rows_per_second": 0.0,
+        "peak_memory_mb": 49.871
+      },
+      "gold_insert": {
+        "duration_seconds": 6.842703,
+        "rows_processed": 232000,
+        "rows_per_second": 33904.731,
+        "peak_memory_mb": 49.871
+      },
+      "gold_delete": {
+        "duration_seconds": 0.000985,
+        "rows_processed": 0,
+        "rows_per_second": 0.0,
+        "peak_memory_mb": 49.871
+      },
+      "integrity_validation": {
+        "duration_seconds": 1.55341,
+        "rows_processed": 232000,
+        "rows_per_second": 149348.846,
+        "peak_memory_mb": 49.871
+      },
+      "batch_final_lock": {
+        "duration_seconds": 0.001193,
+        "rows_processed": 0,
+        "rows_per_second": 0.0,
+        "peak_memory_mb": 49.871
+      },
+      "batch_finalize": {
+        "duration_seconds": 0.001229,
+        "rows_processed": 0,
+        "rows_per_second": 0.0,
+        "peak_memory_mb": 49.871
+      },
+      "total": {
+        "duration_seconds": 51.173941,
+        "rows_processed": 464000,
+        "rows_per_second": 9067.115,
+        "peak_memory_mb": 49.871
+      }
+    }
+  }
+}

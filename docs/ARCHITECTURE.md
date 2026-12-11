@@ -1,5 +1,7 @@
 # KP Data Manager — Arquitectura y plan de implementación
 
+> **Nota V2 (2026-12-11):** Este documento conserva el antecedente histórico del diseño inicial (incluidas referencias históricas a MySQL 5.7.33 y Ubuntu 16.04). El motor objetivo activo en producción es **MySQL 8.0.46** sobre **Ubuntu 24.04**, y la arquitectura vigente para la migración progresiva del motor ETL a Rust está documentada en `docs/rust-migration/01-ARQUITECTURA-V2.md`.
+
 ## 1. Estado del repositorio y alcance de este documento
 
 Fecha de inspección: 2026-10-03.

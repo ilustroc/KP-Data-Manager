@@ -200,6 +200,7 @@ abstract class ImportFeatureTestCase extends TestCase
             $table->string('dataset_code', 50)->nullable();
             $table->string('source_code', 64)->nullable();
             $table->string('refresh_mode', 20)->nullable();
+            $table->string('etl_engine', 16)->nullable();
             $table->string('origen', 50)->nullable();
             $table->string('archivo');
             $table->string('archivo_original')->nullable();

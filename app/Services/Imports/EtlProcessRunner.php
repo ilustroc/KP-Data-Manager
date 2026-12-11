@@ -33,38 +33,136 @@ final class EtlProcessRunner
         'total',
     ];
 
-    public function run(int $batchId): EtlProcessResult
+    public function __construct(
+        private readonly ?EtlEngineResolver $engines = null,
+    ) {}
+
+    public function run(int $batchId, ?string $engine = null): EtlProcessResult
     {
-        return $this->runWorker($batchId, publishOnly: false);
+        return $this->runWorker($batchId, publishOnly: false, engine: $engine);
     }
 
-    public function runPublishOnly(int $batchId): EtlProcessResult
+    public function runPublishOnly(int $batchId, ?string $engine = null): EtlProcessResult
     {
-        return $this->runWorker($batchId, publishOnly: true);
+        return $this->runWorker($batchId, publishOnly: true, engine: $engine);
     }
 
-    private function runWorker(int $batchId, bool $publishOnly): EtlProcessResult
+    /**
+     * Execute Rust kpdm-etl preview (streaming early-stop) for a private file.
+     *
+     * @return array{headers: list<string>, rows: list<list<string|null>>, sample_row_count: int, empty_rows_skipped: int, truncated: bool, duration_seconds: float}
+     */
+    public function runPreview(string $path, string $extension, int $limit = 20): array
     {
-        [$pythonBinary, $workingDirectory] = $this->validatedConfiguration();
+        $rustBinary = $this->validatedRustBinary();
         $command = [
-            $pythonBinary,
-            '-m',
-            'src.worker',
-            '--batch-id',
-            (string) $batchId,
+            $rustBinary,
+            'preview',
+            '--path',
+            $path,
+            '--extension',
+            $extension,
+            '--limit',
+            (string) max(1, $limit),
         ];
-        if ($publishOnly) {
-            $command[] = '--publish-only';
+
+        $timeout = max(10, (int) config('etl.preview_timeout_seconds', 120));
+
+        try {
+            $result = Process::timeout($timeout)->run($command);
+        } catch (ProcessTimedOutException $exception) {
+            Log::error('El proceso Rust de preview excedió el tiempo máximo configurado.');
+
+            throw new InvalidImportFile('El análisis inicial del archivo excedió el tiempo permitido.', previous: $exception);
+        } catch (Throwable $exception) {
+            Log::error('No fue posible iniciar el binario Rust de preview.', [
+                'exception_type' => $exception::class,
+            ]);
+
+            throw new EtlProcessStartFailed('No fue posible iniciar el procesador ETL Rust.');
         }
+
+        if (! $result->successful()) {
+            $diagnostic = $this->lastJsonDiagnostic($result->output())
+                ?? $this->lastJsonDiagnostic($result->errorOutput());
+
+            Log::warning('El preview Rust finalizó con error controlado.', [
+                'exit_code' => $result->exitCode(),
+                'error_type' => $diagnostic['error_type'] ?? null,
+                'stage' => $diagnostic['stage'] ?? 'preview',
+            ]);
+
+            throw new InvalidImportFile('No fue posible leer el archivo para generar el preview.');
+        }
+
+        $payload = null;
+        foreach (preg_split('/\R/', trim($result->output())) ?: [] as $line) {
+            if (trim($line) === '') {
+                continue;
+            }
+            try {
+                $decoded = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+                if (is_array($decoded) && isset($decoded['headers'], $decoded['rows'])) {
+                    $payload = $decoded;
+                }
+            } catch (JsonException) {
+                continue;
+            }
+        }
+
+        if (! is_array($payload) || ! is_array($payload['headers']) || ! is_array($payload['rows'])) {
+            throw new InvalidImportFile('La respuesta del procesador de preview no tiene un formato válido.');
+        }
+
+        return [
+            'headers' => array_values(array_map(static fn (mixed $h): string => (string) $h, $payload['headers'])),
+            'rows' => array_values($payload['rows']),
+            'sample_row_count' => (int) ($payload['sample_row_count'] ?? count($payload['rows'])),
+            'empty_rows_skipped' => (int) ($payload['empty_rows_skipped'] ?? 0),
+            'truncated' => (bool) ($payload['truncated'] ?? false),
+            'duration_seconds' => (float) ($payload['duration_seconds'] ?? 0.0),
+        ];
+    }
+
+    private function runWorker(int $batchId, bool $publishOnly, ?string $engine = null): EtlProcessResult
+    {
+        $resolvedEngine = $engine ?? ($this->engines ?? new EtlEngineResolver)->forBatch($batchId);
+
+        if ($resolvedEngine === EtlEngineResolver::ENGINE_RUST) {
+            $rustBinary = $this->validatedRustBinary();
+            $workingDirectory = trim((string) config('etl.workdir'));
+            $command = [
+                $rustBinary,
+                $publishOnly ? 'recover-publish' : 'process',
+                '--batch-id',
+                (string) $batchId,
+            ];
+            $path = $workingDirectory !== '' && is_dir($workingDirectory) ? $workingDirectory : base_path();
+        } else {
+            [$pythonBinary, $workingDirectory] = $this->validatedConfiguration();
+            $command = [
+                $pythonBinary,
+                '-m',
+                'src.worker',
+                '--batch-id',
+                (string) $batchId,
+            ];
+            if ($publishOnly) {
+                $command[] = '--publish-only';
+            }
+            $path = $workingDirectory;
+        }
+
         $startedAt = hrtime(true);
 
         try {
-            $process = Process::path($workingDirectory);
+            $process = Process::path($path);
             $process = $this->withConfiguredTimeout($process);
             $result = $process->run($command);
         } catch (ProcessTimedOutException $exception) {
             Log::error('El proceso ETL excedió el tiempo máximo configurado.', [
                 'batch_id' => $batchId,
+                'engine' => $resolvedEngine,
             ]);
 
             throw new EtlProcessFailed(
@@ -74,6 +172,7 @@ final class EtlProcessRunner
         } catch (Throwable $exception) {
             Log::error('El sistema operativo no pudo iniciar el proceso ETL.', [
                 'batch_id' => $batchId,
+                'engine' => $resolvedEngine,
                 'exception_type' => $exception::class,
             ]);
 
@@ -109,6 +208,7 @@ final class EtlProcessRunner
         if (! $etlResult->successful()) {
             Log::warning('El proceso ETL finalizó con diagnóstico controlado.', [
                 'batch_id' => $batchId,
+                'engine' => $resolvedEngine,
                 'exit_code' => $etlResult->exitCode,
                 'ultimo_evento' => $etlResult->lastEvent,
                 'stage' => $etlResult->stage,
@@ -122,6 +222,20 @@ final class EtlProcessRunner
         }
 
         return $etlResult;
+    }
+
+    private function validatedRustBinary(): string
+    {
+        if (! config('etl.enabled')) {
+            throw new EtlProcessStartFailed('No fue posible iniciar el procesador ETL.');
+        }
+
+        $rustBinary = trim((string) config('etl.rust_binary'));
+        if ($rustBinary === '' || ! is_file($rustBinary)) {
+            throw new EtlProcessStartFailed('No fue posible iniciar el procesador ETL.');
+        }
+
+        return $rustBinary;
     }
 
     /**

@@ -7,7 +7,8 @@ Aplicación interna de KP INVEST para gobierno, consulta e importación de datos
 - PHP 8.3.35 con `ctype`, `fileinfo`, `filter`, `hash`, `mbstring`, `openssl`, `pdo`, `pdo_mysql`, `session` y `tokenizer`.
 - Composer 2 (`/usr/local/bin/composer83` en producción).
 - Node.js/npm para compilar assets.
-- MySQL Community Server 5.7.33.
+- MySQL Community Server 8.0.46 (MySQL 5.7 está retirado de producción).
+- Rust (`kpdm-etl`) para el motor ETL V2 (dataset `PERSONAS`, compilado en CI; no se requiere el compilador en producción).
 - Nginx apuntando exclusivamente al directorio `public/`.
 
 Laravel está fijado en `composer.lock`; Composer simula la plataforma PHP 8.3.35 para impedir una resolución incompatible con producción.
@@ -52,4 +53,5 @@ La contraseña se solicita de forma oculta para evitar que aparezca en el histor
 
 ## Documentación
 
-La arquitectura, revisión del snapshot MySQL y plan por fases están en `docs/ARCHITECTURE.md`. El snapshot de referencia está en `docs/database-schema.sql` y no debe ejecutarse como migración.
+- Arquitectura V2 (Laravel + Rust ETL + MySQL 8.0.46): `docs/rust-migration/01-ARQUITECTURA-V2.md`
+- Arquitectura histórica y plan inicial: `docs/ARCHITECTURE.md`. El snapshot de referencia está en `docs/database-schema.sql` y no debe ejecutarse como migración.

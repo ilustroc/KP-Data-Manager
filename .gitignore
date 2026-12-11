@@ -30,3 +30,5 @@ Thumbs.db
 etl/tests/fixtures/private/*.xlsx
 
 .pytest-tmp/
+
+/etl-rust/target

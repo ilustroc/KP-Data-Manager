@@ -1,0 +1,169 @@
+name: Rust ETL V2 (PERSONAS) CI & Release Artifact
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-quality-and-build:
+    name: Rust Quality, Audit & Linux x86_64 Build (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: etl-rust
+
+      - name: Check Rust formatting
+        working-directory: etl-rust
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (-D warnings)
+        working-directory: etl-rust
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run Rust unit tests (--locked)
+        working-directory: etl-rust
+        run: cargo test --locked
+
+      - name: Install cargo-audit (CVSS 4.0 compatible)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+
+      - name: Security audit (cargo-audit, blocking)
+        working-directory: etl-rust
+        run: cargo audit --file Cargo.lock
+
+      - name: Build release binary (--locked)
+        working-directory: etl-rust
+        run: |
+          cargo build --release --locked
+          ./target/release/kpdm-etl version
+          ldd ./target/release/kpdm-etl
+          (cd target/release && sha256sum kpdm-etl | tee kpdm-etl.sha256)
+
+      - name: Upload Linux x86_64 binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kpdm-etl-ubuntu2404-x86_64
+          path: |
+            etl-rust/target/release/kpdm-etl
+            etl-rust/target/release/kpdm-etl.sha256
+          retention-days: 30
+
+  mysql8-parity-python-vs-rust:
+    name: Parity Python vs Rust (MySQL 8.0.46) & Python Regressions
+    runs-on: ubuntu-24.04
+    needs: rust-quality-and-build
+
+    services:
+      mysql:
+        image: mysql:8.0.46
+        env:
+          MYSQL_ROOT_PASSWORD: kpdm_parity_root
+        ports:
+          - 33079:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pkpdm_parity_root"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Rust release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: kpdm-etl-ubuntu2404-x86_64
+          path: etl-rust/target/release
+
+      - name: Make binary executable and verify SHA-256 strictly (including negative tamper test)
+        working-directory: etl-rust/target/release
+        run: |
+          chmod +x kpdm-etl
+          sha256sum --strict -c kpdm-etl.sha256
+          mkdir -p /tmp/sha-neg-test
+          cp kpdm-etl /tmp/sha-neg-test/kpdm-etl
+          printf '\x00' >> /tmp/sha-neg-test/kpdm-etl
+          cp kpdm-etl.sha256 /tmp/sha-neg-test/kpdm-etl.sha256
+          if (cd /tmp/sha-neg-test && sha256sum --strict -c kpdm-etl.sha256); then
+            echo "ERROR: tampered binary was not rejected by sha256sum --strict -c"
+            exit 1
+          fi
+          rm -rf /tmp/sha-neg-test
+          echo "Strict SHA-256 verification and negative tamper test passed."
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: etl/requirements.txt
+
+      - name: Install Python ETL dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r etl/requirements.txt cryptography
+
+      - name: Run Python vs Rust parity suite on MySQL 8.0.46
+        env:
+          PARITY_MYSQL_HOST: 127.0.0.1
+          PARITY_MYSQL_PORT: 33079
+          PARITY_MYSQL_ROOT_PASSWORD: kpdm_parity_root
+        run: python etl-rust/scripts/parity_python_vs_rust.py
+
+      - name: Run Python ETL regression suite
+        working-directory: etl
+        run: pytest -q
+
+  laravel-integration:
+    name: Laravel Integration & Async Preview Tests (PHP 8.3)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up PHP 8.3
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: mbstring, pdo, pdo_sqlite, pdo_mysql, xml, zip, fileinfo
+          coverage: none
+
+      - name: Install Composer dependencies
+        run: composer install --no-interaction --prefer-dist --no-progress
+
+      - name: Set up Node and build Vite assets
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Build frontend assets
+        run: |
+          npm ci
+          npm run build
+
+      - name: Prepare testing environment
+        run: |
+          cp .env.example .env
+          php artisan key:generate --force
+
+      - name: Run Laravel test suite
+        run: php artisan test --compact

@@ -25,11 +25,12 @@ class RecoverSearchPublishCommandTest extends ImportFeatureTestCase
 
     public function test_command_invokes_publish_only_worker_without_running_normal_import(): void
     {
+        $batchId = $this->createBatch(['estado' => ImportStatus::Processing->value]);
         Process::fake([
             '*' => Process::result('{"event":"recovery_completed"}', exitCode: 0),
         ]);
 
-        $this->artisan('imports:recover-search-publish', ['batch_id' => 39])
+        $this->artisan('imports:recover-search-publish', ['batch_id' => $batchId])
             ->expectsOutput('Publicación Gold recuperada correctamente.')
             ->assertSuccessful();
 
@@ -38,7 +39,7 @@ class RecoverSearchPublishCommandTest extends ImportFeatureTestCase
             '-m',
             'src.worker',
             '--batch-id',
-            '39',
+            (string) $batchId,
             '--publish-only',
         ]);
     }
