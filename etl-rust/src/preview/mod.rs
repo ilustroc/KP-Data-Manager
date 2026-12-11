@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use chrono::Utc;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::domain::models::{BatchRecord, CellValue, SearchSilverRecord};
 use crate::domain::normalizers::{cell_to_text, is_valid_dni};
@@ -13,6 +14,8 @@ use crate::errors::EtlError;
 use crate::metrics::process_peak_memory_mb;
 use crate::profiles::search::{normalize_search_row, ConflictPolicy, DedupPolicy, SearchDataset};
 use crate::readers::stream_file;
+
+const MAX_ERROR_VALUE_BYTES: usize = 500;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PreviewIssueItem {
@@ -62,6 +65,87 @@ pub struct AnalyzePreviewOutput {
     pub peak_memory_mb: Option<f64>,
     pub errors_csv_written: bool,
     pub analysis: PreviewAnalysisPayload,
+}
+
+/// Compact exact representation of a document identifier:
+/// - 8-digit ASCII DNI stored inline as `[u8; 8]` (zero heap allocation).
+/// - Non-standard FAMILIA document stored as `Other(String)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum CompactDocKey {
+    Dni([u8; 8]),
+    Other(String),
+}
+
+impl CompactDocKey {
+    fn from_str(s: &str) -> Self {
+        let b = s.as_bytes();
+        if b.len() == 8 && b.iter().all(u8::is_ascii_digit) {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(b);
+            Self::Dni(arr)
+        } else {
+            Self::Other(s.to_string())
+        }
+    }
+}
+
+/// Compact exact deduplication key (no truncation):
+/// - `DocPhone([u8; 8], u32)`: exact 8-digit DNI + exact 9-digit phone (`12 bytes`, zero heap alloc).
+/// - `Dni([u8; 8])`: exact 8-digit DNI (`8 bytes`, zero heap alloc).
+/// - `RecordSha256([u8; 32])`: full 256-bit SHA-256 `record_hash` decoded from hex (`32 bytes`, zero heap alloc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CompactDedupKey {
+    Dni([u8; 8]),
+    DocPhone([u8; 8], u32),
+    RecordSha256([u8; 32]),
+}
+
+fn decode_sha256_hex(hex_str: &str) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    if let Ok(bytes) = hex::decode(hex_str) {
+        if bytes.len() == 32 {
+            out.copy_from_slice(&bytes);
+            return out;
+        }
+    }
+    let digest = Sha256::digest(hex_str.as_bytes());
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn sha256_bytes(input: &str) -> [u8; 32] {
+    let digest = Sha256::digest(input.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn compact_dedup_key(rec: &SearchSilverRecord) -> CompactDedupKey {
+    match rec {
+        SearchSilverRecord::Persona(r) => {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&r.documento.as_bytes()[..8]);
+            CompactDedupKey::Dni(arr)
+        }
+        SearchSilverRecord::Telefono(r) => {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&r.documento.as_bytes()[..8]);
+            let phone_num = r.telefono.parse::<u32>().unwrap_or(0);
+            CompactDedupKey::DocPhone(arr, phone_num)
+        }
+        _ => CompactDedupKey::RecordSha256(decode_sha256_hex(rec.record_hash())),
+    }
+}
+
+/// Protect CSV cells against Excel formula injection (`=`, `+`, `-`, `@`, `\t`, `\r`).
+pub fn sanitize_csv_formula(value: &str) -> String {
+    let truncated: String = value.chars().take(MAX_ERROR_VALUE_BYTES).collect();
+    if let Some(first) = truncated.chars().next() {
+        if matches!(first, '=' | '+' | '-' | '@' | '\t' | '\r') {
+            return format!("'{truncated}");
+        }
+    }
+    truncated
 }
 
 fn mask_value(value: Option<&str>, visible: usize) -> Option<String> {
@@ -114,7 +198,9 @@ fn error_message_for_code(code: &str) -> &'static str {
         "SBS_SUMMARY_CONFLICT" => {
             "La identidad DOCUMENTO + FECHA_REPORTE_SBS + COD_SBS aparece con valores distintos."
         }
-        "CONDITION_INVALID" => "La condición SBS no pertenece al catálogo permitido (NOR, CPP, DEF, DUD, PER).",
+        "CONDITION_INVALID" => {
+            "La condición SBS no pertenece al catálogo permitido (NOR, CPP, DEF, DUD, PER)."
+        }
         "AMOUNT_INVALID" => "El monto debe ser un decimal no negativo con máximo 2 decimales.",
         "DAYS_OVERDUE_INVALID" => "Los días de atraso deben ser un entero no negativo.",
         "SBS_DETAIL_SHIFTED_COLUMNS_RECOVERED" => {
@@ -136,6 +222,12 @@ fn cell_preview_text(cell: &CellValue) -> Option<String> {
     cell_to_text(cell).ok().flatten()
 }
 
+/// Full streaming analysis for SEARCH datasets requiring pre-confirmation validation.
+///
+/// Memory model: row parsing is streaming, while exact cross-file deduplication,
+/// unique-document/scope counting, and conflict checks grow linearly with the number of
+/// unique identities using compact inline fixed-size keys (`[u8; 8]` DNIs, `u32` phones,
+/// full 256-bit `[u8; 32]` SHA-256 record hashes — zero truncation, zero per-row heap Strings).
 pub fn analyze_search_preview(
     path: &Path,
     extension: &str,
@@ -171,13 +263,13 @@ pub fn analyze_search_preview(
 
     let mut sample_rows: Vec<Vec<Option<String>>> = Vec::with_capacity(sample_limit);
     let mut total_rows: u64 = 0;
-    let mut invalid_rows_set: HashSet<u64> = HashSet::new();
-    let mut unique_documents: HashSet<String> = HashSet::new();
-    let mut unique_phones: HashSet<String> = HashSet::new();
-    let mut scope_documents: HashSet<String> = HashSet::new();
-    let mut seen_dedup_keys: HashSet<Vec<String>> = HashSet::new();
-    let mut seen_periods: HashSet<String> = HashSet::new();
-    let mut conflicts: HashMap<Vec<String>, String> = HashMap::new();
+    let mut invalid_rows: u64 = 0;
+    let mut unique_documents: HashSet<CompactDocKey> = HashSet::new();
+    let mut unique_phones: HashSet<u32> = HashSet::new();
+    let mut scope_documents: HashSet<CompactDocKey> = HashSet::new();
+    let mut seen_dedup_keys: HashSet<CompactDedupKey> = HashSet::new();
+    let mut seen_periods: HashSet<u32> = HashSet::new();
+    let mut conflicts: HashMap<[u8; 32], [u8; 32]> = HashMap::new();
 
     let mut duplicate_document_phones: u64 = 0;
     let mut invalid_documents: u64 = 0;
@@ -246,14 +338,17 @@ pub fn analyze_search_preview(
                 errors_csv_written = true;
             }
             if let Some(w) = csv_writer.as_mut() {
+                let safe_doc = sanitize_csv_formula(doc.unwrap_or(""));
+                let safe_phone = sanitize_csv_formula(phone.unwrap_or(""));
+                let safe_val = sanitize_csv_formula(raw_val);
                 w.write_record([
                     &row.to_string(),
-                    doc.unwrap_or(""),
-                    phone.unwrap_or(""),
+                    &safe_doc,
+                    &safe_phone,
                     field,
                     code,
                     msg,
-                    raw_val,
+                    &safe_val,
                 ])
                 .map_err(|e| EtlError::FileSecurity(format!("Error escribiendo fila CSV: {e}")))?;
             }
@@ -312,7 +407,7 @@ pub fn analyze_search_preview(
 
         if let Some(ref d) = doc_raw {
             if is_valid_dni(d) || matches!(dataset, SearchDataset::Familia) {
-                unique_documents.insert(d.clone());
+                unique_documents.insert(CompactDocKey::from_str(d));
             }
         }
 
@@ -324,7 +419,7 @@ pub fn analyze_search_preview(
             positions,
             &dummy_batch,
             ingested_at,
-            500,
+            MAX_ERROR_VALUE_BYTES,
         )?;
 
         for warn in &out.warnings {
@@ -347,7 +442,7 @@ pub fn analyze_search_preview(
         }
 
         if !out.errors.is_empty() {
-            invalid_rows_set.insert(row_num);
+            invalid_rows += 1;
             for err in &out.errors {
                 match err.message.as_str() {
                     "DOCUMENT_INVALID" | "DOCUMENT_REQUIRED" => invalid_documents += 1,
@@ -371,36 +466,46 @@ pub fn analyze_search_preview(
 
         if let Some(ref d) = doc_raw {
             if is_valid_dni(d) || matches!(dataset, SearchDataset::Familia) {
-                scope_documents.insert(d.clone());
+                scope_documents.insert(CompactDocKey::from_str(d));
             }
         }
 
         let Some(rec) = out.record else {
-            // e.g. DIRECCIONES empty address row: valid for scope, no Silver record
             return Ok(());
         };
 
         match &rec {
             SearchSilverRecord::Telefono(t) => {
-                unique_phones.insert(t.telefono.clone());
+                if let Ok(p) = t.telefono.parse::<u32>() {
+                    unique_phones.insert(p);
+                }
             }
             SearchSilverRecord::SbsResumen(s) => {
-                seen_periods.insert(s.fecha_reporte_sbs.clone());
+                if let Ok(p) = s.fecha_reporte_sbs.parse::<u32>() {
+                    seen_periods.insert(p);
+                }
             }
             SearchSilverRecord::SbsDetalle(s) => {
-                seen_periods.insert(s.fecha_reporte_sbs.clone());
+                if let Ok(p) = s.fecha_reporte_sbs.parse::<u32>() {
+                    seen_periods.insert(p);
+                }
             }
             SearchSilverRecord::LaboralEssalud(s) => {
-                seen_periods.insert(s.periodo.clone());
+                if let Ok(p) = s.periodo.parse::<u32>() {
+                    seen_periods.insert(p);
+                }
             }
             _ => {}
         }
 
-        // Conflict check
+        // Conflict check using full 256-bit SHA-256 of canonical key and signature
         if let Some((ckey, csig)) = rec.conflict_key_and_signature() {
-            if let Some(prev) = conflicts.get(&ckey) {
-                if prev != &csig {
-                    invalid_rows_set.insert(row_num);
+            let key_joined = ckey.join("|");
+            let khash = sha256_bytes(&key_joined);
+            let shash = sha256_bytes(&csig);
+            if let Some(prev) = conflicts.get(&khash) {
+                if prev != &shash {
+                    invalid_rows += 1;
                     let (field, code) = match dataset.conflict_policy() {
                         ConflictPolicy::VehiclePlate => ("placa", "VEHICLE_PLATE_CONFLICT"),
                         ConflictPolicy::Property => ("partida_registral", "PROPERTY_CONFLICT"),
@@ -413,22 +518,22 @@ pub fn analyze_search_preview(
                         phone_raw.as_deref(),
                         field,
                         code,
-                        &ckey.join("|"),
+                        &key_joined,
                     )?;
                     return Ok(());
                 }
             } else {
-                conflicts.insert(ckey, csig);
+                conflicts.insert(khash, shash);
             }
         }
 
-        // Dedup check
-        let dkey = rec.deduplication_key();
+        // Dedup check using exact compact key
+        let dkey = compact_dedup_key(&rec);
         match dataset.dedup_policy() {
             DedupPolicy::None => {}
             DedupPolicy::ErrorOnDocumentPhone => {
                 if !seen_dedup_keys.insert(dkey) {
-                    invalid_rows_set.insert(row_num);
+                    invalid_rows += 1;
                     duplicate_document_phones += 1;
                     let val = format!(
                         "DOCUMENTO={}; TELEFONO={}",
@@ -447,7 +552,7 @@ pub fn analyze_search_preview(
             }
             DedupPolicy::ErrorOnDocument => {
                 if !seen_dedup_keys.insert(dkey) {
-                    invalid_rows_set.insert(row_num);
+                    invalid_rows += 1;
                     write_error(
                         row_num,
                         doc_raw.as_deref(),
@@ -515,7 +620,6 @@ pub fn analyze_search_preview(
         _ => {}
     }
 
-    let invalid_rows = invalid_rows_set.len() as u64;
     let valid_rows = total_rows.saturating_sub(invalid_rows);
     let sample_row_count = sample_rows.len();
     let truncated = total_rows as usize > sample_row_count;

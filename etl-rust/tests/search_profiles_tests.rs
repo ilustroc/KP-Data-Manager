@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use chrono::NaiveDateTime;
 use kpdm_etl::domain::models::{BatchRecord, CellValue, SearchSilverRecord};
-use kpdm_etl::preview::analyze_search_preview;
+use kpdm_etl::preview::{analyze_search_preview, sanitize_csv_formula};
 use kpdm_etl::profiles::search::telefonos::{is_valid_phone, match_operator};
 use kpdm_etl::profiles::search::{normalize_search_row, SearchDataset};
 use tempfile::NamedTempFile;
@@ -459,4 +459,16 @@ fn laboral_essalud_and_full_analyze_preview_with_errors_csv() {
     assert!(csv_text.contains("PERIOD_INVALID"));
     assert!(csv_text.contains("RUC_INVALID"));
     assert!(csv_text.contains("SALARY_INVALID"));
+}
+
+#[test]
+fn preview_csv_sanitizes_excel_formula_injection() {
+    assert_eq!(
+        sanitize_csv_formula("=cmd|' /C calc'!A0"),
+        "'=cmd|' /C calc'!A0"
+    );
+    assert_eq!(sanitize_csv_formula("+1+1"), "'+1+1");
+    assert_eq!(sanitize_csv_formula("-50"), "'-50");
+    assert_eq!(sanitize_csv_formula("@SUM(1,2)"), "'@SUM(1,2)");
+    assert_eq!(sanitize_csv_formula("00012345"), "00012345");
 }
