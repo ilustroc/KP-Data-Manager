@@ -697,7 +697,65 @@ def main() -> None:
 
             print(f"[parity-all] PASS: {ds_code} (FULL_REPLACE, SCOPE_REPLACE{', UPSERT' if 'upsert_rows' in spec else ''}, ERRORS/CONFLICTS, RECOVER-PUBLISH)")
 
-    print("[parity-all] ALL 9 PHASE-03 SEARCH DATASETS PASSED 100% BYTE-FOR-BYTE PARITY!")
+        # 6. Fault test: CRLF + quoted multiline CSV on DIRECCIONES
+        crlf_path = storage / "direcciones_crlf.csv"
+        crlf_content = (
+            "DOCUMENTO,DIRECCION,DEPARTAMENTO,PROVINCIA,DISTRITO,DATA PROCEDENCIA\r\n"
+            "00039991,\"AV. LINEA 1\nPISO 2\",LIMA,LIMA,MIRAFLORES,RENIEC 2026\r\n"
+        )
+        crlf_path.write_bytes(crlf_content.encode("utf-8"))
+        sha_crlf = hashlib.sha256(crlf_path.read_bytes()).hexdigest()
+        py_bc = register_batch(SCHEMA_SETS["py"][0], "DIRECCIONES", "BASE_DIRECCIONES", "SCOPE_REPLACE", crlf_path.name, "csv", sha_crlf)
+        rs_bc = register_batch(SCHEMA_SETS["rs"][0], "DIRECCIONES", "BASE_DIRECCIONES", "SCOPE_REPLACE", crlf_path.name, "csv", sha_crlf)
+        run_engine("py", py_bc, storage)
+        run_engine("rs", rs_bc, storage)
+        assert_parity("CRLF MULTILINE CSV", "DIRECCIONES", py_bc, rs_bc)
+        print("[parity-all] PASS: CRLF + quoted multiline CSV parity (DIRECCIONES)")
+
+        # 7. Fault test: Altered file SHA-256 rejected fail-closed by Rust (zero Gold impact)
+        tamper_path = storage / "telefonos_tampered.csv"
+        orig_sha = write_csv(tamper_path, ["DOCUMENTO", "TELEFONO", "OPERADOR", "FECHA DATA"], [["00019991", "987654321", "CLARO", "2026-09-01"]])
+        rs_bt = register_batch(SCHEMA_SETS["rs"][0], "TELEFONOS", "BASE_TELEFONOS", "UPSERT", tamper_path.name, "csv", orig_sha)
+        tamper_path.write_text("DOCUMENTO,TELEFONO,OPERADOR,FECHA DATA\n00019991,987654321,ENTEL,2026-09-01\n", encoding="utf-8")
+        try:
+            run_engine("rs", rs_bt, storage)
+            raise AssertionError("Tampered file was NOT rejected by Rust!")
+        except AssertionError as exc:
+            if "failed (rc=" not in str(exc):
+                raise
+        snap_t = fetch_snapshot("rs", rs_bt, "TELEFONOS")
+        assert snap_t["batch"]["estado"] == "ERROR", f"Expected ERROR on tampered file, got {snap_t['batch']['estado']}"
+        print("[parity-all] PASS: Altered SHA-256 rejected fail-closed (TELEFONOS)")
+
+        # 8. Fault test: Advisory lock contention on TELEFONOS blocks publication safely
+        lock_name = f"kpdm:search:{hashlib.sha256(b'TELEFONOS|BASE_TELEFONOS').hexdigest()[:40]}"
+        lock_conn = root_conn()
+        try:
+            with lock_conn.cursor() as cur:
+                cur.execute("SELECT GET_LOCK(%s, 5) AS acquired", (lock_name,))
+                assert int(cur.fetchone()["acquired"]) == 1
+            f_lock = storage / "telefonos_lock.csv"
+            sha_lock = write_csv(f_lock, ["DOCUMENTO", "TELEFONO", "OPERADOR", "FECHA DATA"], [["00019992", "987650001", "CLARO", "2026-09-01"]])
+            rs_bl = register_batch(SCHEMA_SETS["rs"][0], "TELEFONOS", "BASE_TELEFONOS", "UPSERT", f_lock.name, "csv", sha_lock)
+            try:
+                run_engine("rs", rs_bl, storage)
+                raise AssertionError("Advisory lock contention did NOT block publication!")
+            except AssertionError as exc:
+                if "failed (rc=" not in str(exc):
+                    raise
+            snap_l = fetch_snapshot("rs", rs_bl, "TELEFONOS")
+            assert snap_l["batch"]["estado"] == "ERROR"
+            with lock_conn.cursor() as cur:
+                cur.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
+            # Now recover-publish succeeds cleanly once lock is released!
+            run_engine("rs", rs_bl, storage, recover=True)
+            snap_l2 = fetch_snapshot("rs", rs_bl, "TELEFONOS")
+            assert snap_l2["batch"]["estado"] == "COMPLETADO"
+            print("[parity-all] PASS: Advisory lock contention + publish-only recovery (TELEFONOS)")
+        finally:
+            lock_conn.close()
+
+    print("[parity-all] ALL 9 PHASE-03 SEARCH DATASETS + FAULT/RECOVERY TESTS PASSED 100%!")
 
 
 if __name__ == "__main__":

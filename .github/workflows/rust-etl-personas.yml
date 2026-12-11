@@ -134,23 +134,36 @@ jobs:
           PARITY_MYSQL_ROOT_PASSWORD: kpdm_parity_root
         run: python etl-rust/scripts/parity_search_all.py
 
-      - name: Run Linux Ubuntu 24.04 x86_64 synthetic benchmarks (50k/232k/500k + RSS)
+      - name: Run Linux Ubuntu 24.04 x86_64 benchmarks for ALL 10 SEARCH datasets (50k/232k + 500k/1M + RSS)
         env:
-          BENCH_SIZES: "50000,232000,500000"
-          BENCH_DATASETS: "TELEFONOS,DIRECCIONES,SBS_DETALLE,LABORAL_ESSALUD"
-        run: python etl-rust/scripts/benchmark_search_phase03.py
+          BENCH_BASE_SIZES: "50000,232000"
+          BENCH_HV_SIZES: "500000,1000000"
+        run: python etl-rust/scripts/benchmark_vps_all10.py
 
       - name: Run Python ETL regression suite
         working-directory: etl
         run: pytest -q
 
   laravel-integration:
-    name: Laravel Integration & Async Preview Tests (PHP 8.3)
+    name: Laravel Integration, Async Preview & Rust-vs-PHP Preview Parity (PHP 8.3)
     runs-on: ubuntu-24.04
+    needs: rust-quality-and-build
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Download Rust release binary for Rust-vs-PHP preview parity
+        uses: actions/download-artifact@v4
+        with:
+          name: kpdm-etl-ubuntu2404-x86_64
+          path: etl-rust/target/release
+
+      - name: Verify Rust binary SHA-256 strictly
+        working-directory: etl-rust/target/release
+        run: |
+          chmod +x kpdm-etl
+          sha256sum --strict -c kpdm-etl.sha256
 
       - name: Set up PHP 8.3
         uses: shivammathur/setup-php@v2
@@ -178,5 +191,7 @@ jobs:
           cp .env.example .env
           php artisan key:generate --force
 
-      - name: Run Laravel test suite
+      - name: Run Laravel test suite (including Rust vs PHP preview parity)
+        env:
+          ETL_RUST_BINARY: ${{ github.workspace }}/etl-rust/target/release/kpdm-etl
         run: php artisan test --compact
