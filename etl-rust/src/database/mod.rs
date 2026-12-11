@@ -101,7 +101,7 @@ impl MySqlDatabase {
              FROM `{}`.`import_batch` WHERE batch_id = ? LIMIT 1",
             self.settings.control_database
         );
-        let row = sqlx::query(&sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(batch_id)
             .fetch_optional(&mut self.conn)
             .await
@@ -159,7 +159,7 @@ impl MySqlDatabase {
              WHERE batch_id = ? AND estado = 'PENDIENTE'",
             self.settings.control_database
         );
-        let res = sqlx::query(&sql)
+        let res = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(started_at)
             .bind(batch_id)
             .execute(&mut self.conn)
@@ -184,7 +184,7 @@ impl MySqlDatabase {
              WHERE batch_id = ? AND estado = 'PROCESANDO'",
             self.settings.control_database
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(stats.file_rows)
             .bind(stats.inserted_rows)
             .bind(stats.duplicate_rows)
@@ -221,7 +221,7 @@ impl MySqlDatabase {
              ORDER BY source_position",
             self.settings.control_database
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(ds)
             .bind(src)
             .bind(ver)
@@ -570,7 +570,7 @@ impl MySqlDatabase {
              WHERE batch_id = ? AND estado = 'PROCESANDO'",
             self.settings.control_database
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(finished_at)
             .bind(finished_at)
             .bind(stats.file_rows)
@@ -606,7 +606,7 @@ impl MySqlDatabase {
              WHERE batch_id = ? AND estado IN ('PENDIENTE', 'PROCESANDO')",
             self.settings.control_database
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(finished_at)
             .bind(stats.file_rows)
             .bind(stats.inserted_rows)
@@ -635,7 +635,7 @@ impl MySqlDatabase {
              WHERE batch_id = ? AND estado = 'PROCESANDO'",
             self.settings.control_database
         );
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(finished_at)
             .bind(batch_id)
             .execute(&mut self.conn)
@@ -662,7 +662,7 @@ impl MySqlDatabase {
              FROM `{}`.`import_batch` WHERE batch_id = ? LIMIT 1",
             self.settings.control_database
         );
-        let persisted = sqlx::query(&row_sql)
+        let persisted = sqlx::query(sqlx::AssertSqlSafe(row_sql))
             .bind(batch.batch_id)
             .fetch_optional(&mut self.conn)
             .await
@@ -687,7 +687,7 @@ impl MySqlDatabase {
 
         let bronze_count = self
             .count_query(
-                &format!(
+                format!(
                     "SELECT COUNT(*) AS total FROM `{}`.`search_raw_row` WHERE dataset_code = ? AND source_code = ? AND batch_id = ?",
                     self.settings.bronze_database
                 ),
@@ -697,7 +697,7 @@ impl MySqlDatabase {
 
         let silver_count = self
             .count_by_batch(
-                &format!(
+                format!(
                     "SELECT COUNT(*) AS total FROM `{}`.`search_personas` WHERE batch_id = ?",
                     self.settings.silver_database
                 ),
@@ -707,7 +707,7 @@ impl MySqlDatabase {
 
         let scope_count = self
             .count_by_batch(
-                &format!(
+                format!(
                     "SELECT COUNT(*) AS total FROM `{}`.`import_scope_document` WHERE batch_id = ?",
                     self.settings.control_database
                 ),
@@ -728,7 +728,7 @@ impl MySqlDatabase {
              LIMIT 1",
             self.settings.control_database
         );
-        let source_row = sqlx::query(&src_sql)
+        let source_row = sqlx::query(sqlx::AssertSqlSafe(src_sql))
             .bind("PERSONAS")
             .bind(source_code)
             .fetch_optional(&mut self.conn)
@@ -868,7 +868,7 @@ impl MySqlDatabase {
                      WHERE scope.batch_id = ? AND gold.source_code = ?",
                     self.settings.gold_database, self.settings.control_database
                 );
-                let del_res = sqlx::query(&del_sql)
+                let del_res = sqlx::query(sqlx::AssertSqlSafe(del_sql))
                     .bind(batch.batch_id)
                     .bind(source_code)
                     .execute(&mut self.conn)
@@ -915,7 +915,7 @@ impl MySqlDatabase {
                     "DELETE FROM `{}`.`search_person_index` WHERE source_code = ? AND batch_id <> ?",
                     self.settings.gold_database
                 );
-                let del_res = sqlx::query(&del_sql)
+                let del_res = sqlx::query(sqlx::AssertSqlSafe(del_sql))
                     .bind(source_code)
                     .bind(batch.batch_id)
                     .execute(&mut self.conn)
@@ -940,7 +940,7 @@ impl MySqlDatabase {
             let t_int = Instant::now();
             let silver_count = self
                 .count_by_batch(
-                    &format!(
+                    format!(
                         "SELECT COUNT(*) AS total FROM `{}`.`search_personas` WHERE batch_id = ?",
                         self.settings.silver_database
                     ),
@@ -949,7 +949,7 @@ impl MySqlDatabase {
                 .await?;
             let bronze_count = self
                 .count_query(
-                    &format!(
+                    format!(
                         "SELECT COUNT(*) AS total FROM `{}`.`search_raw_row` WHERE dataset_code = ? AND source_code = ? AND batch_id = ?",
                         self.settings.bronze_database
                     ),
@@ -958,7 +958,7 @@ impl MySqlDatabase {
                 .await?;
             let scope_count = self
                 .count_by_batch(
-                    &format!(
+                    format!(
                         "SELECT COUNT(*) AS total FROM `{}`.`import_scope_document` WHERE batch_id = ?",
                         self.settings.control_database
                     ),
@@ -983,7 +983,7 @@ impl MySqlDatabase {
                  WHERE silver.batch_id = ? AND scope.id IS NULL LIMIT 1",
                 self.settings.silver_database, self.settings.control_database
             );
-            let silver_without_scope = sqlx::query(&silver_without_scope_sql)
+            let silver_without_scope = sqlx::query(sqlx::AssertSqlSafe(silver_without_scope_sql))
                 .bind(batch.batch_id)
                 .fetch_optional(&mut self.conn)
                 .await
@@ -997,7 +997,7 @@ impl MySqlDatabase {
                  WHERE scope.batch_id = ? AND silver.person_id IS NULL LIMIT 1",
                 self.settings.control_database, self.settings.silver_database
             );
-            let scope_without_silver = sqlx::query(&scope_without_silver_sql)
+            let scope_without_silver = sqlx::query(sqlx::AssertSqlSafe(scope_without_silver_sql))
                 .bind(batch.batch_id)
                 .fetch_optional(&mut self.conn)
                 .await
@@ -1014,7 +1014,7 @@ impl MySqlDatabase {
                 "SELECT COUNT(*) AS total FROM `{}`.`search_person_index` WHERE source_code = ? AND batch_id = ?",
                 self.settings.gold_database
             );
-            let pub_row = sqlx::query(&pub_count_sql)
+            let pub_row = sqlx::query(sqlx::AssertSqlSafe(pub_count_sql))
                 .bind(source_code)
                 .bind(batch.batch_id)
                 .fetch_one(&mut self.conn)
@@ -1043,7 +1043,7 @@ impl MySqlDatabase {
                  FROM `{}`.`import_batch` WHERE batch_id = ? FOR UPDATE",
                 self.settings.control_database
             );
-            let locked = sqlx::query(&lock_batch_sql)
+            let locked = sqlx::query(sqlx::AssertSqlSafe(lock_batch_sql))
                 .bind(batch.batch_id)
                 .fetch_optional(&mut self.conn)
                 .await
@@ -1116,7 +1116,7 @@ impl MySqlDatabase {
                  WHERE batch_id = ? AND estado {state_clause}",
                 self.settings.control_database
             );
-            let fin_res = sqlx::query(&fin_sql)
+            let fin_res = sqlx::query(sqlx::AssertSqlSafe(fin_sql))
                 .bind(published_at)
                 .bind(published_at)
                 .bind(published_at)
@@ -1204,7 +1204,7 @@ impl MySqlDatabase {
                     updated_at = VALUES(updated_at)",
             );
         }
-        sqlx::query(&sql)
+        sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(published_at)
             .bind(batch_id)
             .execute(&mut self.conn)
@@ -1232,7 +1232,7 @@ impl MySqlDatabase {
                AND source.is_active = 1{lock_clause}",
             self.settings.control_database
         );
-        let rows = sqlx::query(&sql)
+        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind("PERSONAS")
             .fetch_all(&mut self.conn)
             .await
@@ -1258,7 +1258,7 @@ impl MySqlDatabase {
             "SELECT 1 AS found FROM `{}`.`search_person_index` WHERE source_code <> ? LIMIT 1",
             self.settings.gold_database
         );
-        let found = sqlx::query(&sql)
+        let found = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(source_code)
             .fetch_optional(&mut self.conn)
             .await
@@ -1296,8 +1296,8 @@ impl MySqlDatabase {
         Ok(())
     }
 
-    async fn count_by_batch(&mut self, sql: &str, batch_id: i64) -> Result<u64, EtlError> {
-        let row = sqlx::query(sql)
+    async fn count_by_batch(&mut self, sql: String, batch_id: i64) -> Result<u64, EtlError> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(batch_id)
             .fetch_one(&mut self.conn)
             .await
@@ -1307,11 +1307,11 @@ impl MySqlDatabase {
 
     async fn count_query(
         &mut self,
-        sql: &str,
+        sql: String,
         params: &[(&str, Option<&str>, Option<i64>)],
     ) -> Result<u64, EtlError> {
         let (ds, src, bid) = params[0];
-        let row = sqlx::query(sql)
+        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(ds)
             .bind(src.unwrap_or(""))
             .bind(bid.unwrap_or(0))

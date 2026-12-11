@@ -121,10 +121,15 @@ fn col_ref_to_idx(col_ref: &str) -> Option<usize> {
     }
 }
 
-fn local_name(name: &[u8]) -> &[u8] {
-    match name.iter().rposition(|&b| b == b':') {
-        Some(pos) => &name[pos + 1..],
-        None => name,
+fn local_name(name: &str) -> &str {
+    name.rsplit(':').next().unwrap_or(name)
+}
+
+fn append_general_ref(out: &mut String, e: &quick_xml::events::BytesRef<'_>) {
+    if let Ok(Some(ch)) = e.resolve_char_ref() {
+        out.push(ch);
+    } else if let Some(resolved) = quick_xml::escape::resolve_xml_entity(e.as_ref()) {
+        out.push_str(resolved);
     }
 }
 
@@ -160,16 +165,22 @@ fn parse_workbook_meta(archive: &mut ZipArchive<File>) -> Result<(String, bool),
     loop {
         match rdr.read_event_into(&mut buf) {
             Ok(Event::Empty(e)) | Ok(Event::Start(e)) => {
-                if local_name(e.name().as_ref()) == b"Relationship" {
+                if local_name(e.name().as_ref()) == "Relationship" {
                     let mut id = None;
                     let mut target = None;
                     for attr in e.attributes().flatten() {
                         match local_name(attr.key.as_ref()) {
-                            b"Id" => {
-                                id = attr.unescape_value().ok().map(|v| v.into_owned());
+                            "Id" => {
+                                id = attr
+                                    .normalized_value(quick_xml::XmlVersion::default())
+                                    .ok()
+                                    .map(|v| v.into_owned());
                             }
-                            b"Target" => {
-                                target = attr.unescape_value().ok().map(|v| v.into_owned());
+                            "Target" => {
+                                target = attr
+                                    .normalized_value(quick_xml::XmlVersion::default())
+                                    .ok()
+                                    .map(|v| v.into_owned());
                             }
                             _ => {}
                         }
@@ -197,19 +208,22 @@ fn parse_workbook_meta(archive: &mut ZipArchive<File>) -> Result<(String, bool),
     loop {
         match rdr.read_event_into(&mut buf) {
             Ok(Event::Empty(e)) | Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
-                b"workbookPr" => {
+                "workbookPr" => {
                     for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"date1904" {
-                            if let Ok(v) = attr.unescape_value() {
+                        if local_name(attr.key.as_ref()) == "date1904" {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
                                 epoch_1904 = v == "1" || v.eq_ignore_ascii_case("true");
                             }
                         }
                     }
                 }
-                b"sheet" if first_sheet_rid.is_none() => {
+                "sheet" if first_sheet_rid.is_none() => {
                     for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"id" {
-                            first_sheet_rid = attr.unescape_value().ok().map(|v| v.into_owned());
+                        if local_name(attr.key.as_ref()) == "id" {
+                            first_sheet_rid = attr
+                                .normalized_value(quick_xml::XmlVersion::default())
+                                .ok()
+                                .map(|v| v.into_owned());
                         }
                     }
                 }
@@ -254,12 +268,12 @@ fn parse_styles(archive: &mut ZipArchive<File>) -> StylesInfo {
     loop {
         match rdr.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
-                b"cellXfs" => in_cell_xfs = true,
-                b"xf" if in_cell_xfs => {
+                "cellXfs" => in_cell_xfs = true,
+                "xf" if in_cell_xfs => {
                     let mut num_fmt_id = 0u32;
                     for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"numFmtId" {
-                            if let Ok(v) = attr.unescape_value() {
+                        if local_name(attr.key.as_ref()) == "numFmtId" {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
                                 num_fmt_id = v.parse::<u32>().unwrap_or(0);
                             }
                         }
@@ -269,19 +283,22 @@ fn parse_styles(archive: &mut ZipArchive<File>) -> StylesInfo {
                 _ => {}
             },
             Ok(Event::Empty(e)) => match local_name(e.name().as_ref()) {
-                b"numFmt" => {
+                "numFmt" => {
                     let mut id = None;
                     let mut code = None;
                     for attr in e.attributes().flatten() {
                         match local_name(attr.key.as_ref()) {
-                            b"numFmtId" => {
+                            "numFmtId" => {
                                 id = attr
-                                    .unescape_value()
+                                    .normalized_value(quick_xml::XmlVersion::default())
                                     .ok()
                                     .and_then(|v| v.parse::<u32>().ok());
                             }
-                            b"formatCode" => {
-                                code = attr.unescape_value().ok().map(|v| v.into_owned());
+                            "formatCode" => {
+                                code = attr
+                                    .normalized_value(quick_xml::XmlVersion::default())
+                                    .ok()
+                                    .map(|v| v.into_owned());
                             }
                             _ => {}
                         }
@@ -290,11 +307,11 @@ fn parse_styles(archive: &mut ZipArchive<File>) -> StylesInfo {
                         info.custom_num_fmts.insert(k, v);
                     }
                 }
-                b"xf" if in_cell_xfs => {
+                "xf" if in_cell_xfs => {
                     let mut num_fmt_id = 0u32;
                     for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"numFmtId" {
-                            if let Ok(v) = attr.unescape_value() {
+                        if local_name(attr.key.as_ref()) == "numFmtId" {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
                                 num_fmt_id = v.parse::<u32>().unwrap_or(0);
                             }
                         }
@@ -304,7 +321,7 @@ fn parse_styles(archive: &mut ZipArchive<File>) -> StylesInfo {
                 _ => {}
             },
             Ok(Event::End(e)) => {
-                if local_name(e.name().as_ref()) == b"cellXfs" {
+                if local_name(e.name().as_ref()) == "cellXfs" {
                     in_cell_xfs = false;
                 }
             }
@@ -351,31 +368,30 @@ fn load_shared_strings_subset(
     loop {
         match rdr.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
-                b"si" => {
+                "si" => {
                     in_si = true;
                     current_text.clear();
                     capture = needed.is_none_or(|set| set.contains(&current_idx));
                 }
-                b"t" if in_si && capture => {
+                "t" if in_si && capture => {
                     in_t = true;
                 }
                 _ => {}
             },
             Ok(Event::Text(e)) if in_t && capture => {
-                if let Ok(t) = e.unescape() {
-                    current_text.push_str(&t);
-                }
+                current_text.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) if in_t && capture => {
+                append_general_ref(&mut current_text, &e);
             }
             Ok(Event::CData(e)) if in_t && capture => {
-                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
-                    current_text.push_str(t);
-                }
+                current_text.push_str(e.as_ref());
             }
             Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
-                b"t" => {
+                "t" => {
                     in_t = false;
                 }
-                b"si" => {
+                "si" => {
                     if capture {
                         map.insert(current_idx, std::mem::take(&mut current_text));
                     }
@@ -428,28 +444,27 @@ fn load_all_shared_strings(archive: &mut ZipArchive<File>) -> Result<Vec<String>
     loop {
         match rdr.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
-                b"si" => {
+                "si" => {
                     in_si = true;
                     current_text.clear();
                 }
-                b"t" if in_si => {
+                "t" if in_si => {
                     in_t = true;
                 }
                 _ => {}
             },
             Ok(Event::Text(e)) if in_t => {
-                if let Ok(t) = e.unescape() {
-                    current_text.push_str(&t);
-                }
+                current_text.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) if in_t => {
+                append_general_ref(&mut current_text, &e);
             }
             Ok(Event::CData(e)) if in_t => {
-                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
-                    current_text.push_str(t);
-                }
+                current_text.push_str(e.as_ref());
             }
             Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
-                b"t" => in_t = false,
-                b"si" => {
+                "t" => in_t = false,
+                "si" => {
                     list.push(std::mem::take(&mut current_text));
                     in_si = false;
                     in_t = false;
@@ -624,13 +639,13 @@ where
     loop {
         match rdr.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => match local_name(e.name().as_ref()) {
-                b"row" => {
+                "row" => {
                     in_row = true;
                     row_cells.clear();
                     current_row_num += 1;
                     for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"r" {
-                            if let Ok(v) = attr.unescape_value() {
+                        if local_name(attr.key.as_ref()) == "r" {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
                                 if let Ok(parsed) = v.parse::<u64>() {
                                     current_row_num = parsed;
                                 }
@@ -638,7 +653,7 @@ where
                         }
                     }
                 }
-                b"c" if in_row => {
+                "c" if in_row => {
                     in_cell = true;
                     cell_type.clear();
                     cell_style = None;
@@ -646,18 +661,24 @@ where
                     let mut explicit_col = None;
                     for attr in e.attributes().flatten() {
                         match local_name(attr.key.as_ref()) {
-                            b"r" => {
-                                if let Ok(v) = attr.unescape_value() {
+                            "r" => {
+                                if let Ok(v) =
+                                    attr.normalized_value(quick_xml::XmlVersion::default())
+                                {
                                     explicit_col = col_ref_to_idx(&v);
                                 }
                             }
-                            b"t" => {
-                                if let Ok(v) = attr.unescape_value() {
+                            "t" => {
+                                if let Ok(v) =
+                                    attr.normalized_value(quick_xml::XmlVersion::default())
+                                {
                                     cell_type.push_str(&v);
                                 }
                             }
-                            b"s" => {
-                                if let Ok(v) = attr.unescape_value() {
+                            "s" => {
+                                if let Ok(v) =
+                                    attr.normalized_value(quick_xml::XmlVersion::default())
+                                {
                                     cell_style = v.parse::<usize>().ok();
                                 }
                             }
@@ -666,23 +687,23 @@ where
                     }
                     cell_col_idx = explicit_col.unwrap_or(row_cells.len());
                 }
-                b"v" if in_cell => {
+                "v" if in_cell => {
                     in_v = true;
                 }
-                b"is" if in_cell => {
+                "is" if in_cell => {
                     in_is = true;
                 }
-                b"t" if in_is => {
+                "t" if in_is => {
                     in_t = true;
                 }
                 _ => {}
             },
             Ok(Event::Empty(e)) => {
-                if in_row && local_name(e.name().as_ref()) == b"c" {
+                if in_row && local_name(e.name().as_ref()) == "c" {
                     let mut explicit_col = None;
                     for attr in e.attributes().flatten() {
-                        if local_name(attr.key.as_ref()) == b"r" {
-                            if let Ok(v) = attr.unescape_value() {
+                        if local_name(attr.key.as_ref()) == "r" {
+                            if let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::default()) {
                                 explicit_col = col_ref_to_idx(&v);
                             }
                         }
@@ -694,20 +715,19 @@ where
                 }
             }
             Ok(Event::Text(e)) if in_v || in_t => {
-                if let Ok(t) = e.unescape() {
-                    val_buf.push_str(&t);
-                }
+                val_buf.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(e)) if in_v || in_t => {
+                append_general_ref(&mut val_buf, &e);
             }
             Ok(Event::CData(e)) if in_v || in_t => {
-                if let Ok(t) = std::str::from_utf8(e.as_ref()) {
-                    val_buf.push_str(t);
-                }
+                val_buf.push_str(e.as_ref());
             }
             Ok(Event::End(e)) => match local_name(e.name().as_ref()) {
-                b"v" => in_v = false,
-                b"t" => in_t = false,
-                b"is" => in_is = false,
-                b"c" if in_cell => {
+                "v" => in_v = false,
+                "t" => in_t = false,
+                "is" => in_is = false,
+                "c" if in_cell => {
                     let deferred = match cell_type.as_str() {
                         "s" => match val_buf.trim().parse::<usize>() {
                             Ok(idx) => DeferredCell::SharedString(idx),
@@ -735,7 +755,7 @@ where
                     in_is = false;
                     in_t = false;
                 }
-                b"row" if in_row => {
+                "row" if in_row => {
                     in_row = false;
                     let keep_going = on_raw_row(current_row_num, std::mem::take(&mut row_cells))?;
                     if !keep_going {
