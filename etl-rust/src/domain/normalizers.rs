@@ -9,6 +9,23 @@ pub fn is_valid_dni(value: &str) -> bool {
     value.len() == 8 && value.bytes().all(|b| b.is_ascii_digit())
 }
 
+pub fn is_valid_digits(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len && value.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub fn is_valid_period_yyyymm(value: &str) -> bool {
+    if !is_valid_digits(value, 6) {
+        return false;
+    }
+    let year: u32 = value[0..4].parse().unwrap_or(0);
+    let month: u32 = value[4..6].parse().unwrap_or(0);
+    (1900..=2100).contains(&year) && (1..=12).contains(&month)
+}
+
+pub fn collapse_whitespace(value: &str) -> String {
+    value.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn normalize_header(value: &str) -> String {
     value
         .replace('\u{00A0}', " ")
@@ -90,6 +107,168 @@ pub fn normalize_optional_text(
         }
     }
     Ok(text)
+}
+
+/// Matches Python DM-F4 `normalized_text(cell, max_length, field_label, required)`.
+pub fn normalize_collapsed_text(
+    cell: &CellValue,
+    max_length: usize,
+    field_label: &str,
+    required: bool,
+) -> Result<Option<String>, EtlError> {
+    let raw = cell_to_text(cell)?;
+    let Some(s) = raw else {
+        if required {
+            return Err(EtlError::FieldNormalization(format!(
+                "{field_label} obligatorio"
+            )));
+        }
+        return Ok(None);
+    };
+    let collapsed = collapse_whitespace(&s);
+    if collapsed.is_empty() {
+        if required {
+            return Err(EtlError::FieldNormalization(format!(
+                "{field_label} obligatorio"
+            )));
+        }
+        return Ok(None);
+    }
+    if collapsed.chars().count() > max_length {
+        return Err(EtlError::FieldNormalization(format!(
+            "{field_label} excede {max_length} caracteres"
+        )));
+    }
+    Ok(Some(collapsed))
+}
+
+/// Matches Python DM-F4 `normalize_year(cell)` (1900..=2100 integer).
+pub fn normalize_year(cell: &CellValue) -> Result<Option<u16>, EtlError> {
+    let Some(text) = cell_to_text(cell)? else {
+        return Ok(None);
+    };
+    let value = Decimal::from_str(&text)
+        .map_err(|_| EtlError::FieldNormalization("YEAR_INVALID".to_string()))?;
+    if !value.fract().is_zero() {
+        return Err(EtlError::FieldNormalization("YEAR_INVALID".to_string()));
+    }
+    let year: i64 = value
+        .trunc()
+        .to_string()
+        .parse()
+        .map_err(|_| EtlError::FieldNormalization("YEAR_INVALID".to_string()))?;
+    if !(1900..=2100).contains(&year) {
+        return Err(EtlError::FieldNormalization("YEAR_INVALID".to_string()));
+    }
+    Ok(Some(year as u16))
+}
+
+/// Matches Python `extract_procedencia_anio`: first standalone 4-digit sequence `(?<![0-9])([0-9]{4})(?![0-9])`.
+pub fn extract_procedencia_anio(text: Option<&str>) -> Option<u16> {
+    let s = text?;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i - start == 4 {
+                if let Ok(year) = s[start..i].parse::<u16>() {
+                    return Some(year);
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Matches Python DM-F5 `dmf5_optional_text`.
+pub fn dmf5_optional_text(
+    cell: &CellValue,
+    max_length: usize,
+    field_upper: &str,
+    uppercase: bool,
+) -> Result<Option<String>, EtlError> {
+    let Some(raw) = cell_to_text(cell)? else {
+        return Ok(None);
+    };
+    let collapsed = collapse_whitespace(&raw);
+    if collapsed.is_empty() {
+        return Ok(None);
+    }
+    if collapsed.chars().count() > max_length {
+        return Err(EtlError::FieldNormalization(format!(
+            "{field_upper}_INVALID"
+        )));
+    }
+    if uppercase {
+        Ok(Some(collapsed.to_uppercase()))
+    } else {
+        Ok(Some(collapsed))
+    }
+}
+
+/// Matches Python DM-F5 `optional_decimal`: strips `,`, non-negative `^[0-9]+(?:\.[0-9]+)?$`,
+/// exact scale without rounding, range `[min, max]`, rendered with fixed `scale_dp` decimal places.
+pub fn dmf5_optional_decimal(
+    cell: &CellValue,
+    error_code: &str,
+    scale_dp: u32,
+    min: Decimal,
+    max: Decimal,
+) -> Result<Option<Decimal>, EtlError> {
+    let Some(raw) = cell_to_text(cell)? else {
+        return Ok(None);
+    };
+    let cleaned = raw.replace(',', "");
+    if !is_unsigned_decimal_literal(&cleaned) {
+        return Err(EtlError::FieldNormalization(error_code.to_string()));
+    }
+    let parsed = Decimal::from_str(&cleaned)
+        .map_err(|_| EtlError::FieldNormalization(error_code.to_string()))?;
+    let rounded = parsed.round_dp(scale_dp);
+    if parsed != rounded || rounded < min || rounded > max {
+        return Err(EtlError::FieldNormalization(error_code.to_string()));
+    }
+    let mut scaled = rounded;
+    scaled.rescale(scale_dp);
+    Ok(Some(scaled))
+}
+
+fn is_unsigned_decimal_literal(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut parts = s.split('.');
+    let int_part = match parts.next() {
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => p,
+        _ => return false,
+    };
+    let _ = int_part;
+    match parts.next() {
+        None => true,
+        Some(frac) => {
+            !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()) && parts.next().is_none()
+        }
+    }
+}
+
+/// Matches Python DM-F5 `nonnegative_integer`: `^[0-9]+$`.
+pub fn dmf5_nonnegative_u32(cell: &CellValue, error_code: &str) -> Result<Option<u32>, EtlError> {
+    let Some(raw) = cell_to_text(cell)? else {
+        return Ok(None);
+    };
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(EtlError::FieldNormalization(error_code.to_string()));
+    }
+    let val = raw
+        .parse::<u32>()
+        .map_err(|_| EtlError::FieldNormalization(error_code.to_string()))?;
+    Ok(Some(val))
 }
 
 pub fn normalize_date(cell: &CellValue) -> Result<NaiveDate, EtlError> {

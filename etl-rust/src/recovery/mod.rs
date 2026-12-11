@@ -4,30 +4,43 @@ use crate::database::MySqlDatabase;
 use crate::domain::models::{BatchRecord, ProcessingResult};
 use crate::errors::EtlError;
 use crate::metrics::{emit_json_event, SearchMetrics};
+use crate::profiles::search::SearchDataset;
 
-pub fn validate_recovery_batch(batch: &BatchRecord) -> Result<(), EtlError> {
+pub fn validate_recovery_batch(batch: &BatchRecord) -> Result<SearchDataset, EtlError> {
     if batch.estado != "PROCESANDO" && batch.estado != "ERROR" {
         return Err(EtlError::BatchState(format!(
             "El batch #{} está en {}; no es recuperable.",
             batch.batch_id, batch.estado
         )));
     }
+    let dataset = match batch.dataset_code.as_deref() {
+        Some(code) => SearchDataset::from_code(code)?,
+        None => {
+            return Err(EtlError::StructuralFile(
+                "El batch no corresponde a una recuperación SEARCH publicable.".to_string(),
+            ))
+        }
+    };
     if batch.tipo != "SEARCH"
-        || batch.dataset_code.as_deref() != Some("PERSONAS")
         || batch.source_code.is_none()
-        || !matches!(
-            batch.refresh_mode.as_deref(),
-            Some("FULL_REPLACE") | Some("SCOPE_REPLACE")
-        )
+        || !dataset
+            .supports_refresh_mode(batch.refresh_mode.as_deref(), batch.source_code.as_deref())
     {
         return Err(EtlError::StructuralFile(
-            "El batch no corresponde a una recuperación SEARCH PERSONAS publicable.".to_string(),
+            "El batch no corresponde a una recuperación SEARCH publicable.".to_string(),
         ));
     }
-    Ok(())
+    Ok(dataset)
 }
 
 pub async fn recover_personas_publish(
+    db: &mut MySqlDatabase,
+    batch_id: i64,
+) -> Result<ProcessingResult, EtlError> {
+    recover_search_publish(db, batch_id).await
+}
+
+pub async fn recover_search_publish(
     db: &mut MySqlDatabase,
     batch_id: i64,
 ) -> Result<ProcessingResult, EtlError> {
@@ -35,7 +48,7 @@ pub async fn recover_personas_publish(
         .get_batch(batch_id)
         .await?
         .ok_or_else(|| EtlError::BatchNotFound(format!("No existe el batch #{batch_id}.")))?;
-    validate_recovery_batch(&batch)?;
+    let _dataset = validate_recovery_batch(&batch)?;
 
     let mut metrics = SearchMetrics::new(
         batch.batch_id,
@@ -43,14 +56,13 @@ pub async fn recover_personas_publish(
         batch.refresh_mode.clone(),
     );
 
-    let mut ctx = serde_json::Map::new();
-    ctx.insert("batch_id".into(), serde_json::Value::from(batch_id));
-    emit_json_event("INFO", "recovery_started", ctx);
+    let mut ctx_start = serde_json::Map::new();
+    ctx_start.insert("batch_id".into(), serde_json::Value::from(batch_id));
+    emit_json_event("INFO", "recovery_started", ctx_start);
 
     let mut stage = "recovery_preflight";
-    let outcome: Result<ProcessingResult, EtlError> = async {
-        let stats = db.preflight_personas_recovery(&batch, &mut metrics).await?;
-
+    let res: Result<ProcessingResult, EtlError> = async {
+        let stats = db.preflight_search_recovery(&batch, &mut metrics).await?;
         let mut ctx_ok = serde_json::Map::new();
         ctx_ok.insert("batch_id".into(), serde_json::Value::from(batch_id));
         emit_json_event("INFO", "recovery_preflight_ok", ctx_ok);
@@ -60,16 +72,16 @@ pub async fn recover_personas_publish(
         ctx_pub.insert("batch_id".into(), serde_json::Value::from(batch_id));
         emit_json_event("INFO", "search_gold_publish_started", ctx_pub);
 
-        db.publish_personas_gold(&batch, Utc::now().naive_utc(), &stats, true, &mut metrics)
+        db.publish_search_gold(&batch, Utc::now().naive_utc(), &stats, true, &mut metrics)
             .await?;
+
+        let mut ctx_pub_done = serde_json::Map::new();
+        ctx_pub_done.insert("batch_id".into(), serde_json::Value::from(batch_id));
+        emit_json_event("INFO", "search_gold_publish_completed", ctx_pub_done);
 
         let mut ctx_done = serde_json::Map::new();
         ctx_done.insert("batch_id".into(), serde_json::Value::from(batch_id));
-        emit_json_event("INFO", "search_gold_publish_completed", ctx_done);
-
-        let mut ctx_rec = serde_json::Map::new();
-        ctx_rec.insert("batch_id".into(), serde_json::Value::from(batch_id));
-        emit_json_event("INFO", "recovery_completed", ctx_rec);
+        emit_json_event("INFO", "recovery_completed", ctx_done);
 
         Ok(ProcessingResult {
             batch_id,
@@ -79,41 +91,30 @@ pub async fn recover_personas_publish(
     }
     .await;
 
-    match outcome {
-        Ok(res) => {
-            metrics.emit_stdout(true);
-            Ok(res)
-        }
+    let outcome = match res {
+        Ok(r) => Ok(r),
         Err(err) => {
             if let Err(mark_err) = db
                 .mark_search_recovery_failed(batch_id, Utc::now().naive_utc())
                 .await
             {
-                let mut ctx_m = serde_json::Map::new();
-                ctx_m.insert("batch_id".into(), serde_json::Value::from(batch_id));
-                ctx_m.insert("stage".into(), serde_json::Value::from(stage));
-                ctx_m.insert(
+                let mut mctx = serde_json::Map::new();
+                mctx.insert("batch_id".into(), serde_json::Value::from(batch_id));
+                mctx.insert("stage".into(), serde_json::Value::from(stage));
+                mctx.insert(
                     "error_type".into(),
                     serde_json::Value::from(mark_err.error_type_name()),
                 );
-                emit_json_event("ERROR", "search_recovery_failure_mark_failed", ctx_m);
+                emit_json_event("ERROR", "search_recovery_failure_mark_failed", mctx);
             }
-            let mut ctx_f = serde_json::Map::new();
-            ctx_f.insert("batch_id".into(), serde_json::Value::from(batch_id));
-            ctx_f.insert("stage".into(), serde_json::Value::from(stage));
-            ctx_f.insert(
+            let mut fctx = serde_json::Map::new();
+            fctx.insert("batch_id".into(), serde_json::Value::from(batch_id));
+            fctx.insert("stage".into(), serde_json::Value::from(stage));
+            fctx.insert(
                 "error_type".into(),
                 serde_json::Value::from(err.error_type_name()),
             );
-            ctx_f.insert(
-                "error_code".into(),
-                match err.db_error_code() {
-                    Some(c) => serde_json::Value::from(c),
-                    None => serde_json::Value::Null,
-                },
-            );
-            emit_json_event("ERROR", "search_recovery_failed", ctx_f);
-            metrics.emit_stdout(false);
+            emit_json_event("ERROR", "search_recovery_failed", fctx);
             Err(EtlError::SearchRecovery {
                 stage: stage.to_string(),
                 error_type: err.error_type_name().to_string(),
@@ -122,5 +123,8 @@ pub async fn recover_personas_publish(
                 retryable: err.is_retryable(),
             })
         }
-    }
+    };
+
+    metrics.emit_stdout(outcome.is_ok());
+    outcome
 }

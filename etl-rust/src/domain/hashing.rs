@@ -1,4 +1,5 @@
 use chrono::NaiveDate;
+use rust_decimal::Decimal;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -51,6 +52,40 @@ pub enum NormalizedFieldValue<'a> {
     Null,
     Date(NaiveDate),
     Str(&'a str),
+    OwnedStr(String),
+    U16(u16),
+    U32(u32),
+    Decimal(Decimal),
+}
+
+impl<'a> NormalizedFieldValue<'a> {
+    pub fn opt_str(opt: Option<&'a str>) -> Self {
+        match opt {
+            Some(s) => Self::Str(s),
+            None => Self::Null,
+        }
+    }
+
+    pub fn opt_u16(opt: Option<u16>) -> Self {
+        match opt {
+            Some(v) => Self::U16(v),
+            None => Self::Null,
+        }
+    }
+
+    pub fn opt_u32(opt: Option<u32>) -> Self {
+        match opt {
+            Some(v) => Self::U32(v),
+            None => Self::Null,
+        }
+    }
+
+    pub fn opt_decimal(opt: Option<Decimal>) -> Self {
+        match opt {
+            Some(v) => Self::Decimal(v),
+            None => Self::Null,
+        }
+    }
 }
 
 fn to_canonical_cell<'a>(cell: &CellValue) -> CanonicalCell<'a> {
@@ -126,6 +161,22 @@ pub fn record_hash(fields: &[(&str, NormalizedFieldValue<'_>)]) -> String {
                 NormalizedFieldValue::Str(s) => CanonicalNormalizedValue {
                     kind: "string",
                     value: serde_json::Value::String((*s).to_string()),
+                },
+                NormalizedFieldValue::OwnedStr(s) => CanonicalNormalizedValue {
+                    kind: "string",
+                    value: serde_json::Value::String(s.clone()),
+                },
+                NormalizedFieldValue::U16(v) => CanonicalNormalizedValue {
+                    kind: "string",
+                    value: serde_json::Value::String(v.to_string()),
+                },
+                NormalizedFieldValue::U32(v) => CanonicalNormalizedValue {
+                    kind: "string",
+                    value: serde_json::Value::String(v.to_string()),
+                },
+                NormalizedFieldValue::Decimal(d) => CanonicalNormalizedValue {
+                    kind: "string",
+                    value: serde_json::Value::String(d.to_string()),
                 },
             };
             CanonicalRecordField {

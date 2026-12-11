@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "kpdm-etl",
     version,
-    about = "KP-Data-Manager V2 native Rust ETL engine"
+    about = "KP-Data-Manager V2 native Rust ETL engine (all 10 SEARCH datasets)"
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -34,6 +34,24 @@ pub enum Commands {
         limit: usize,
     },
 
+    /// Genera un análisis completo streaming para datasets SEARCH con análisis obligatorio.
+    AnalyzePreview {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long)]
+        extension: String,
+        #[arg(long)]
+        dataset: String,
+        #[arg(long)]
+        mapping_json: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        #[arg(long, default_value_t = 100)]
+        error_limit: usize,
+        #[arg(long)]
+        errors_out: Option<PathBuf>,
+    },
+
     /// Valida estructural y funcionalmente un archivo local sin escribir en MySQL.
     Validate {
         #[arg(long)]
@@ -44,7 +62,7 @@ pub enum Commands {
         dataset: String,
     },
 
-    /// Procesa un batch SEARCH PERSONAS completo (Bronze -> Silver -> Gold).
+    /// Procesa un batch SEARCH completo (Bronze -> Silver -> Gold) para cualquiera de los 10 datasets.
     Process {
         #[arg(long)]
         batch_id: i64,
@@ -52,7 +70,7 @@ pub enum Commands {
         env_file: Option<PathBuf>,
     },
 
-    /// Recupera la publicación Gold (publish-only) de un batch SEARCH PERSONAS.
+    /// Recupera la publicación Gold (publish-only) de un batch SEARCH.
     RecoverPublish {
         #[arg(long)]
         batch_id: i64,

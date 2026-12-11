@@ -1,9 +1,9 @@
 [package]
 name = "kpdm-etl"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
-description = "KP-Data-Manager V2 native Rust ETL engine (PERSONAS and shared core)"
+description = "KP-Data-Manager V2 native Rust ETL engine (all 10 SEARCH datasets)"
 license = "Proprietary"
 
 [[bin]]
