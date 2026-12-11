@@ -227,6 +227,31 @@ class RustSearchPhase03Test extends TestCase
             'updated_at' => now('UTC')->format('Y-m-d H:i:s'),
         ]);
 
+        $service = app(SearchImportPreviewService::class);
+        $previewWithoutIdentity = $service->get($token, $owner);
+        $this->assertFalse($service->hasValidAnalysisForMapping($previewWithoutIdentity, $mapping));
+
+        $validIdentity = $service->computeAnalysisIdentity($previewWithoutIdentity, $mapping);
+        $sortedMapping = $mapping;
+        ksort($sortedMapping);
+        $firstReport = "search-previews/{$owner->id}/{$token}.g1.errors.csv";
+        Storage::disk('imports')->put($firstReport, "FILA,ERROR\n2,DOCUMENT_INVALID\n");
+        DB::table('search_import_previews')->where('token', $token)->update([
+            'analysis_identity' => $validIdentity,
+            'analysis_mapping_hash' => hash('sha256', json_encode($sortedMapping, JSON_UNESCAPED_UNICODE)),
+            'errors_csv_path' => $firstReport,
+        ]);
+        $currentPreview = $service->get($token, $owner);
+        $this->assertNotNull($service->errorsCsvPath($currentPreview, $owner));
+        DB::table('search_import_previews')->where('token', $token)->update(['analysis_generation' => 2]);
+        $this->assertNull($service->errorsCsvPath($currentPreview, $owner));
+        DB::table('search_import_previews')->where('token', $token)->update([
+            'analysis_generation' => 1,
+            'analysis_identity' => null,
+            'errors_csv_path' => null,
+        ]);
+        Storage::disk('imports')->delete($firstReport);
+
         // Another user cannot access or download errors
         $this->actingAs($otherUser)
             ->get(route('imports.search.preview.errors', $token))
@@ -278,6 +303,11 @@ class RustSearchPhase03Test extends TestCase
         $service = app(SearchImportPreviewService::class);
         $preview = $service->get($token, $user);
 
+        Config::set('database.connections.preview_missing', array_merge(config('database.connections.sqlite'), ['database' => ':memory:']));
+        Config::set('imports.search.control_connection', 'preview_missing');
+        $this->assertFalse($service->claimForConfirmation($preview, $user));
+        Config::set('imports.search.control_connection', config('database.default'));
+
         // First claim succeeds, second concurrent claim fails atomically
         $this->assertTrue($service->claimForConfirmation($preview, $user));
         $this->assertFalse($service->claimForConfirmation($preview, $user));
@@ -286,5 +316,52 @@ class RustSearchPhase03Test extends TestCase
         Storage::disk('imports')->put($storedPath, $csvBody."00099999,tampered@example.com\n");
         $this->expectException(InvalidImportFile::class);
         $service->verifyFileIntegrity($preview);
+    }
+
+    public function test_failed_reanalysis_dispatch_marks_the_new_generation_as_error(): void
+    {
+        $user = User::factory()->operator()->create();
+        $token = Str::uuid()->toString();
+        $mapping = ['documento' => 'DOCUMENTO'];
+        DB::table('search_import_previews')->insert([
+            'token' => $token,
+            'user_id' => $user->id,
+            'dataset_code' => 'TELEFONOS',
+            'source_code' => 'BASE_TELEFONOS',
+            'refresh_mode' => 'FULL_REPLACE',
+            'origin' => 'HISTORICO',
+            'status' => SearchImportPreviewService::STATUS_READY,
+            'stored_path' => "search-previews/{$user->id}/{$token}.csv",
+            'original_name' => 'failed_dispatch.csv',
+            'extension' => 'csv',
+            'mime_type' => 'text/csv',
+            'size_bytes' => 10,
+            'sha256' => str_repeat('a', 64),
+            'headers_json' => json_encode(['DOCUMENTO']),
+            'rows_json' => json_encode([['00000001']]),
+            'suggested_mapping_json' => json_encode($mapping),
+            'analysis_generation' => 1,
+            'sample_row_count' => 1,
+            'empty_rows_skipped' => 0,
+            'truncated' => false,
+            'expires_at' => now('UTC')->addMinutes(30)->format('Y-m-d H:i:s'),
+            'created_at' => now('UTC')->format('Y-m-d H:i:s'),
+            'updated_at' => now('UTC')->format('Y-m-d H:i:s'),
+        ]);
+
+        $service = app(SearchImportPreviewService::class);
+        $preview = $service->get($token, $user);
+        Config::set('queue.default', 'missing-queue-connection');
+
+        try {
+            $service->requestReanalysis($preview, $mapping, $user);
+            $this->fail('El despacho debía fallar.');
+        } catch (InvalidImportFile $exception) {
+            $this->assertStringContainsString('No fue posible encolar', $exception->getMessage());
+        }
+
+        $record = DB::table('search_import_previews')->where('token', $token)->first();
+        $this->assertSame(2, (int) $record->analysis_generation);
+        $this->assertSame(SearchImportPreviewService::STATUS_ERROR, $record->status);
     }
 }

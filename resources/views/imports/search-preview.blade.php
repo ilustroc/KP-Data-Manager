@@ -3,7 +3,7 @@
 @php
     $datasetLabel = $preview?->datasetCode ?? $previewState['dataset_code'] ?? 'SEARCH';
     $statusValue = $previewState['status'] ?? 'LISTO';
-    $isPendingOrProcessing = in_array($statusValue, ['PENDIENTE', 'PROCESANDO'], true);
+    $isPendingOrProcessing = in_array($statusValue, ['PENDIENTE', 'PROCESANDO', 'CONFIRMANDO'], true);
     $isError = $statusValue === 'ERROR';
 @endphp
 
@@ -24,19 +24,27 @@
                     <div>
                         <span class="kp-label">Estado del preview</span>
                         <h2 class="mt-1 text-base font-semibold text-ink" id="async-preview-heading">
-                            {{ $statusValue === 'PENDIENTE' ? 'Archivo recibido — Preview pendiente en cola' : 'Preview en procesamiento' }}
+                            {{ match ($statusValue) {
+                                'PENDIENTE' => 'Archivo recibido — Preview pendiente en cola',
+                                'CONFIRMANDO' => 'Confirmación en curso',
+                                default => 'Preview en procesamiento',
+                            } }}
                         </h2>
                         <p class="mt-1 text-xs text-muted">
                             Archivo: <strong>{{ $previewState['original_name'] }}</strong> · Fuente: {{ $previewState['source_code'] }} · Modo: {{ $previewState['refresh_mode'] }}
                         </p>
                         <p class="mt-1 text-xs text-muted">
-                            El motor ETL está leyendo los encabezados y una muestra de hasta 20 registros sin bloquear el navegador. Esta vista se actualizará automáticamente.
+                            {{ $statusValue === 'CONFIRMANDO'
+                                ? 'Se está registrando la carga. Esta vista se actualizará automáticamente.'
+                                : 'El motor ETL está leyendo los encabezados y una muestra de hasta 20 registros sin bloquear el navegador. Esta vista se actualizará automáticamente.' }}
                         </p>
                     </div>
-                    <form method="POST" action="{{ route('imports.search.preview.cancel', $previewState['token']) }}">
-                        @csrf
-                        <button type="submit" class="kp-btn-secondary whitespace-nowrap">Cancelar solicitud</button>
-                    </form>
+                    @if ($statusValue !== 'CONFIRMANDO')
+                        <form method="POST" action="{{ route('imports.search.preview.cancel', $previewState['token']) }}">
+                            @csrf
+                            <button type="submit" class="kp-btn-secondary whitespace-nowrap">Cancelar solicitud</button>
+                        </form>
+                    @endif
                 </div>
             </section>
 
@@ -60,8 +68,8 @@
                                 window.location.reload();
                                 return;
                             }
-                            if (heading && data.status === 'PROCESANDO') {
-                                heading.textContent = 'Preview en procesamiento';
+                            if (heading && (data.status === 'PROCESANDO' || data.status === 'CONFIRMANDO')) {
+                                heading.textContent = data.status === 'CONFIRMANDO' ? 'Confirmación en curso' : 'Preview en procesamiento';
                             }
                         } catch (_) {
                             // retry on next tick

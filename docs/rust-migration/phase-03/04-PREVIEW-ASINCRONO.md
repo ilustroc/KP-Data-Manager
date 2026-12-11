@@ -11,10 +11,12 @@
    - SHA-256 canónico de: `contract_version (v2-rust-search-1)`, `file_sha256`, `dataset_code`, `source_code`, `profile_version`, `refresh_mode`, `mapping` (ordenado), `user_id` y `etl_engine`.
 4. **Cambio de mapping en confirmación (`POST /cargas/search/confirmar`):**
    - **Nunca ejecuta Rust de forma síncrona en HTTP.**
-   - Si `analysis_identity` no coincide con el mapping enviado: invoca `requestReanalysis()` -> invalida `analysis_json`/`analysis_identity`/`errors_csv_path`, elimina el CSV de errores obsoleto, incrementa `analysis_generation`, despacha `GenerateSearchPreview($token, $newGen)` y redirige al polling.
-   - Antes de confirmar verifica integridad SHA-256 del archivo y ejecuta un claim atómico `claimForConfirmation()` (`LISTO -> CONFIRMADO` con `analysis_generation`) que bloquea confirmaciones concurrentes duplicadas.
+   - Si `analysis_identity` no coincide con el mapping enviado: `requestReanalysis()` bloquea la fila, exige propietario, estado `LISTO`, vencimiento y generación anterior; confirma `LISTO -> PENDIENTE` con una generación nueva antes de despachar. Un fallo de despacho deja la generación en `ERROR`.
+   - Antes de confirmar verifica integridad SHA-256 y ejecuta `LISTO -> CONFIRMANDO` condicionado por propietario, vencimiento, generación y ausencia de batch registrado.
+   - El registro copia el archivo al destino del batch; en una misma transacción registra el batch y `CONFIRMANDO -> CONFIRMADO` con `registered_batch_id`. Ante fallo previo al commit, la fuente sigue disponible y el claim vuelve a `LISTO`; nunca vuelve a `LISTO` si el batch está registrado. Tras cinco minutos, un claim abandonado se reconcilia al consultar el preview.
+   - Si falla el despacho después del commit, el batch permanece registrado y pendiente. Reenviar la confirmación redirige al mismo batch y reintenta el despacho; no crea otro batch.
 5. **Descarga de errores (`GET /cargas/search/preview/{token}/errores`):**
-   - Para datasets Rust **nunca recurre a analizadores PHP (`writeErrors`)**: valida propiedad, expiración, estado `LISTO` e identidad del análisis, y transmite `errors_csv_path` en O(1) vía `fpassthru()`. Si el reporte no está disponible, encola regeneración asíncrona sin bloquear HTTP.
+   - Para datasets Rust **nunca recurre a analizadores PHP (`writeErrors`)**: valida propiedad, expiración, estado `LISTO`, generación, identidad y hash del mapping; exige la ruta privada exacta `token.g<gen>.errors.csv`. Abre el archivo antes de transmitirlo vía `fpassthru()`. Si falta, solicita regeneración asíncrona.
    - Todas las celdas del CSV de errores están protegidas contra inyección de fórmulas Excel (`=`, `+`, `-`, `@`, `\t`, `\r` prefijadas con `'`).
 
 ## 2. Modelo de memoria del análisis Rust (`etl-rust/src/preview/mod.rs`)
@@ -34,3 +36,5 @@ Columnas agregadas a `kp_control.search_import_previews`:
 - `analysis_mapping_hash CHAR(64) NULL`
 - `analysis_identity CHAR(64) NULL`
 - `errors_csv_path VARCHAR(255) NULL`
+
+La extensión `067_add_registered_batch_to_search_import_previews.sql` agrega `registered_batch_id BIGINT UNSIGNED NULL UNIQUE` para enlazar atómicamente la confirmación con su batch.

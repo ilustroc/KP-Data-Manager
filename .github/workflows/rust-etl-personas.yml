@@ -134,7 +134,7 @@ jobs:
           PARITY_MYSQL_ROOT_PASSWORD: kpdm_parity_root
         run: python etl-rust/scripts/parity_search_all.py
 
-      - name: Run Linux Ubuntu 24.04 x86_64 benchmarks for ALL 10 SEARCH datasets (50k/232k + 500k/1M + RSS)
+      - name: Run preview and analyze-preview benchmarks for all 10 SEARCH datasets (50k/232k + 500k/1M + RSS)
         env:
           BENCH_BASE_SIZES: "50000,232000"
           BENCH_HV_SIZES: "500000,1000000"
@@ -145,9 +145,23 @@ jobs:
         run: pytest -q
 
   laravel-integration:
-    name: Laravel Integration, Async Preview & Rust-vs-PHP Preview Parity (PHP 8.3)
+    name: Laravel Integration, MySQL Concurrency & Rust-vs-PHP Preview Parity (PHP 8.3)
     runs-on: ubuntu-24.04
     needs: rust-quality-and-build
+
+    services:
+      mysql:
+        image: mysql:8.0.46
+        env:
+          MYSQL_ROOT_PASSWORD: kpdm_concurrency_root
+          MYSQL_DATABASE: kpdm_phase03_test
+        ports:
+          - 33079:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pkpdm_concurrency_root"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
 
     steps:
       - name: Checkout
@@ -194,4 +208,9 @@ jobs:
       - name: Run Laravel test suite (including Rust vs PHP preview parity)
         env:
           ETL_RUST_BINARY: ${{ github.workspace }}/etl-rust/target/release/kpdm-etl
+          KPDM_MYSQL_TEST_HOST: 127.0.0.1
+          KPDM_MYSQL_TEST_PORT: 33079
+          KPDM_MYSQL_TEST_DATABASE: kpdm_phase03_test
+          KPDM_MYSQL_TEST_USER: root
+          KPDM_MYSQL_TEST_PASSWORD: kpdm_concurrency_root
         run: php artisan test --compact

@@ -52,7 +52,7 @@ sudo systemctl start kpdm-etl.service
 sudo -u kpdeploy /usr/bin/php /var/www/kp-data-manager/artisan up
 ```
 
-> **Migración `066`:** Las columnas agregadas a `kp_control.search_import_previews` son aditivas y nullable; **no** ejecutar `migrate:rollback` ni `DROP COLUMN` en producción. Batches históricos con `etl_engine = NULL` o `'python'` continúan procesándose normalmente con Python.
+> **Migraciones `066` y `067`:** Las columnas agregadas a `kp_control.search_import_previews` son aditivas; **no** ejecutar `migrate:rollback` ni `DROP COLUMN` en producción. Esperar a que no existan previews `CONFIRMANDO` ni batches pendientes antes de retirar el binario. Batches históricos con `etl_engine = NULL` o `'python'` continúan procesándose normalmente con Python.
 
 ## 5. Recuperación de datos publicados
 

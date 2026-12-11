@@ -2,7 +2,7 @@
 
 ## 1. Benchmarks reales en Linux Ubuntu 24.04 x86_64 (tras compactación de claves exactas `[u8; 8]` / `u32` / `[u8; 32]`)
 
-Ejecutados con `etl-rust/scripts/benchmark_vps_all10.py` y el binario release `kpdm-etl v0.2.0` en `ubuntu-24.04` (CI run `48866651769`, pico RSS real vía `/proc/self/status` `VmHWM`, fixtures 100% sintéticos, cero PII):
+Ejecutados con `etl-rust/scripts/benchmark_vps_all10.py` y el binario release `kpdm-etl v0.2.0` en `ubuntu-24.04` (CI run `48866651769`, pico RSS real vía `/proc/self/status` `VmHWM`, fixtures 100% sintéticos, cero PII). **Estas cifras miden exclusivamente `preview` / `analyze-preview`; no miden importación Bronze-Silver-Gold.**
 
 ### Todos los 10 datasets — 50,000 y 232,000 filas (CSV)
 

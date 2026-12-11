@@ -104,10 +104,12 @@ final class SearchImportController extends Controller
         string $token,
         SearchImportPreviewService $previews,
     ): RedirectResponse {
-        $previews->cancelAsync($token, request()->user());
+        $cancelled = $previews->cancelAsync($token, request()->user());
 
         return redirect()->route('imports.create')
-            ->with('status', 'La solicitud de preview fue cancelada y el archivo temporal fue eliminado.');
+            ->with($cancelled ? 'status' : 'warning', $cancelled
+                ? 'La solicitud de preview fue cancelada y el archivo temporal fue eliminado.'
+                : 'El preview ya fue confirmado, cancelado o actualizado.');
     }
 
     public function confirm(
@@ -120,7 +122,26 @@ final class SearchImportController extends Controller
         $validated = $request->validated();
         $preview = null;
         try {
-            $preview = $previews->get($validated['token'], $request->user());
+            try {
+                $preview = $previews->get($validated['token'], $request->user());
+            } catch (InvalidImportFile $exception) {
+                $registeredBatchId = $previews->confirmedBatchId($validated['token'], $request->user());
+                if ($registeredBatchId === null) {
+                    throw $exception;
+                }
+
+                if ($registration->isBatchPending($registeredBatchId)) {
+                    try {
+                        $dispatcher->dispatch($registeredBatchId);
+                    } catch (ImportDispatchFailed) {
+                        return redirect()->route('imports.show', $registeredBatchId)
+                            ->with('warning', "La carga #{$registeredBatchId} ya está registrada, pero sigue pendiente de despacho.");
+                    }
+                }
+
+                return redirect()->route('imports.show', $registeredBatchId)
+                    ->with('status', "La carga SEARCH #{$registeredBatchId} ya estaba registrada.");
+            }
             $mapping = $validated['mapping'];
             $definition = $definitions->resolve(DatasetCode::from($preview->datasetCode));
             $this->assertValidMapping($mapping, $preview->headers, $definition->requiredFields());
@@ -145,23 +166,30 @@ final class SearchImportController extends Controller
                 throw new InvalidImportFile('El archivo no es apto para procesar. Corrige los errores del preview.');
             }
 
-            // Atomic double-confirm protection
             if (! $previews->claimForConfirmation($preview, $request->user())) {
                 throw new InvalidImportFile('El preview ya fue confirmado, cancelado o actualizado por un nuevo análisis.');
             }
 
             $batchId = $registration->register($preview, $mapping, $request->user());
-            $previews->forget($preview, deleteFile: false);
             $dispatcher->dispatch($batchId);
+            $previews->forget($preview, deleteFile: false);
         } catch (DuplicateImportFile $exception) {
             if ($preview !== null) {
-                $previews->forget($preview);
+                $previews->discardDuplicateConfirmation($preview, $request->user());
             }
 
             return redirect()->route('imports.show', $exception->batchId)->with('warning', $exception->getMessage());
         } catch (InvalidImportFile|ImportRegistrationFailed|SearchImportConfigurationException $exception) {
+            if ($preview !== null) {
+                $previews->releaseConfirmation($preview, $request->user());
+            }
+
             return back()->withInput()->withErrors(['mapping' => $exception->getMessage()]);
         } catch (ImportDispatchFailed) {
+            if ($preview !== null) {
+                $previews->forget($preview, deleteFile: false);
+            }
+
             return redirect()->route('imports.show', $batchId)
                 ->with('warning', "La carga #{$batchId} fue registrada, pero no fue posible enviarla a procesamiento.");
         }
@@ -192,27 +220,33 @@ final class SearchImportController extends Controller
         if ($preview->etlEngine === EtlEngineResolver::ENGINE_RUST) {
             $precomputedCsv = $previews->errorsCsvPath($preview, request()->user());
             if ($precomputedCsv === null) {
-                $previews->requestReanalysis(
-                    $preview,
-                    $preview->appliedMapping ?? $preview->suggestedMapping,
-                    request()->user(),
-                );
+                try {
+                    $previews->requestReanalysis(
+                        $preview,
+                        $preview->appliedMapping ?? $preview->suggestedMapping,
+                        request()->user(),
+                    );
+                } catch (InvalidImportFile $exception) {
+                    return redirect()->route('imports.create')->withErrors(['archivo' => $exception->getMessage()]);
+                }
 
                 return redirect()
                     ->route('imports.search.preview.show', $preview->token)
                     ->with('warning', 'El reporte de errores no estaba disponible para el mapping vigente; se encoló una regeneración asíncrona.');
             }
 
+            $stream = fopen($precomputedCsv, 'rb');
+            if ($stream === false) {
+                return redirect()->route('imports.search.preview.show', $preview->token)
+                    ->with('warning', 'El reporte de errores dejó de estar disponible. Solicita un nuevo análisis.');
+            }
+
             return response()->streamDownload(
-                function () use ($precomputedCsv): void {
-                    $in = fopen($precomputedCsv, 'rb');
-                    if ($in === false) {
-                        return;
-                    }
+                function () use ($stream): void {
                     try {
-                        fpassthru($in);
+                        fpassthru($stream);
                     } finally {
-                        fclose($in);
+                        fclose($stream);
                     }
                 },
                 $filename,

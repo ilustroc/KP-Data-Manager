@@ -18,13 +18,13 @@ mysql -u root -p -e "
   WHERE estado IN ('RECIBIDO','PENDIENTE','PROCESANDO');
   SELECT COUNT(*) AS jobs_pendientes FROM kp_control.jobs;
   SELECT token, dataset_code, status, expires_at FROM kp_control.search_import_previews
-  WHERE status IN ('PENDIENTE','PROCESANDO','LISTO') AND expires_at > UTC_TIMESTAMP();
+  WHERE status IN ('PENDIENTE','PROCESANDO','LISTO','CONFIRMANDO') AND expires_at > UTC_TIMESTAMP();
 "
 ```
 
 > **Criterio de parada:**
 > - Si hay batches en `RECIBIDO`/`PENDIENTE`/`PROCESANDO` o `jobs_pendientes > 0`: esperar a que finalicen.
-> - Si existen previews en estado `LISTO` pendientes de confirmación: esperar a que el usuario los confirme o expire su TTL (30 min), o cancelarlos explícitamente antes del cambio de versión para evitar inconsistencias de esquema entre `v0.1.0` y `v0.2.0`.
+> - Si existen previews en estado `LISTO` o `CONFIRMANDO`: esperar a que la confirmación concluya o a que el claim abandonado se reconcilie; no borrar su archivo durante el registro.
 
 ## 2. Respaldos privados comprimidos y verificación SHA-256
 
@@ -106,7 +106,7 @@ Confirmar que:
 - Propietario/grupo/modo exactos: `-rwxr-x--- root kpdm-imports`.
 - `version` devuelve `"0.2.0"` y los 10 datasets en `supported_datasets`.
 
-## 6. Migración SQL `066` mediante cuenta administrativa (sin ampliar privilegios de Laravel)
+## 6. Migraciones SQL `066` y `067` mediante cuenta administrativa (sin ampliar privilegios de Laravel)
 
 > `kp_data_manager_app`@`127.0.0.1` no posee permisos `DDL` ni `INSERT` sobre `kp_control.migrations`. No conceder privilegios generales.
 
@@ -114,12 +114,15 @@ Confirmar que:
 # 6.1 Aplicar SQL aditivo 066
 mysql -u root -p < /var/www/kp-data-manager/database/sql/066_extend_search_import_previews_analysis.sql
 
-# 6.2 Verificación exacta de las 6 nuevas columnas
+# 6.1b Aplicar SQL aditivo 067 tras verificar que 066 terminó correctamente
+mysql -u root -p < /var/www/kp-data-manager/database/sql/067_add_registered_batch_to_search_import_previews.sql
+
+# 6.2 Verificación exacta de las 7 nuevas columnas
 mysql -u root -p -e "
   SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT
   FROM information_schema.COLUMNS
   WHERE TABLE_SCHEMA = 'kp_control' AND TABLE_NAME = 'search_import_previews'
-    AND COLUMN_NAME IN ('analysis_generation','mapping_json','analysis_json','analysis_mapping_hash','analysis_identity','errors_csv_path')
+    AND COLUMN_NAME IN ('analysis_generation','mapping_json','analysis_json','analysis_mapping_hash','analysis_identity','errors_csv_path','registered_batch_id')
   ORDER BY ORDINAL_POSITION;
 "
 
@@ -137,6 +140,37 @@ mysql -u root -p -e "
 # 6.4 Verificar permisos efectivos (sin ampliar DDL ni migrations)
 mysql -u root -p -e "SHOW GRANTS FOR 'kp_data_manager_app'@'127.0.0.1';"
 ```
+
+Registrar administrativamente la migración `067` después de verificar la columna y su índice único:
+
+```bash
+mysql -u root -p -e "
+  INSERT INTO kp_control.migrations (migration, batch)
+  SELECT '2026_12_11_204339_add_registered_batch_to_search_import_previews_table', COALESCE(MAX(batch), 0) + 1
+  FROM kp_control.migrations
+  WHERE NOT EXISTS (
+    SELECT 1 FROM kp_control.migrations
+    WHERE migration = '2026_12_11_204339_add_registered_batch_to_search_import_previews_table'
+  );
+"
+```
+
+No ejecutar la migración Laravel con la cuenta de aplicación sin privilegio DDL.
+
+### Reconciliación de confirmaciones interrumpidas
+
+```sql
+SELECT token, user_id, status, analysis_generation, registered_batch_id, updated_at
+FROM kp_control.search_import_previews
+WHERE status = 'CONFIRMANDO' AND updated_at < UTC_TIMESTAMP() - INTERVAL 5 MINUTE;
+
+SELECT p.token, p.user_id, p.registered_batch_id, b.estado
+FROM kp_control.search_import_previews p
+JOIN kp_control.import_batch b ON b.batch_id = p.registered_batch_id
+WHERE p.status = 'CONFIRMADO' AND b.estado = 'PENDIENTE';
+```
+
+La consulta normal del preview reconcilia claims `CONFIRMANDO` antiguos sin batch registrado. Una confirmación repetida por el propietario reintenta el despacho de un batch ya registrado y pendiente. No modificar estados manualmente ni borrar archivos de un preview `CONFIRMANDO`.
 
 ## 7. Health check, cachés seguras y activación individual de flags
 
