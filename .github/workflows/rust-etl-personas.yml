@@ -38,11 +38,14 @@ jobs:
         working-directory: etl-rust
         run: cargo test --locked
 
-      - name: Security audit (cargo-audit)
-        uses: rustsec/audit-check@v2
+      - name: Install cargo-audit (versioned)
+        uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          cargo-lock-path: etl-rust/Cargo.lock
+          tool: cargo-audit@0.21.2
+
+      - name: Security audit (cargo-audit, blocking)
+        working-directory: etl-rust
+        run: cargo audit --file Cargo.lock
 
       - name: Build release binary (--locked)
         working-directory: etl-rust
@@ -50,7 +53,7 @@ jobs:
           cargo build --release --locked
           ./target/release/kpdm-etl version
           ldd ./target/release/kpdm-etl
-          sha256sum ./target/release/kpdm-etl | tee ./target/release/kpdm-etl.sha256
+          (cd target/release && sha256sum kpdm-etl | tee kpdm-etl.sha256)
 
       - name: Upload Linux x86_64 binary artifact
         uses: actions/upload-artifact@v4
@@ -89,11 +92,21 @@ jobs:
           name: kpdm-etl-ubuntu2404-x86_64
           path: etl-rust/target/release
 
-      - name: Make binary executable and verify SHA-256
+      - name: Make binary executable and verify SHA-256 strictly (including negative tamper test)
         working-directory: etl-rust/target/release
         run: |
           chmod +x kpdm-etl
-          sha256sum -c kpdm-etl.sha256 || sha256sum kpdm-etl
+          sha256sum --strict -c kpdm-etl.sha256
+          mkdir -p /tmp/sha-neg-test
+          cp kpdm-etl /tmp/sha-neg-test/kpdm-etl
+          printf '\x00' >> /tmp/sha-neg-test/kpdm-etl
+          cp kpdm-etl.sha256 /tmp/sha-neg-test/kpdm-etl.sha256
+          if (cd /tmp/sha-neg-test && sha256sum --strict -c kpdm-etl.sha256); then
+            echo "ERROR: tampered binary was not rejected by sha256sum --strict -c"
+            exit 1
+          fi
+          rm -rf /tmp/sha-neg-test
+          echo "Strict SHA-256 verification and negative tamper test passed."
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
