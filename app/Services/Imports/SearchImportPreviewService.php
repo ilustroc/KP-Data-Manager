@@ -4,17 +4,34 @@ namespace App\Services\Imports;
 
 use App\DatasetCode;
 use App\ImportOrigin;
+use App\Jobs\GenerateSearchPreview;
 use App\Models\User;
 use App\RefreshMode;
 use App\SearchSourceCode;
 use Closure;
+use Illuminate\Database\ConnectionInterface;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Session\Store;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Throwable;
 
 final class SearchImportPreviewService
 {
     private const SESSION_PREFIX = 'search_import_preview.';
+
+    public const STATUS_PENDING = 'PENDIENTE';
+
+    public const STATUS_PROCESSING = 'PROCESANDO';
+
+    public const STATUS_READY = 'LISTO';
+
+    public const STATUS_ERROR = 'ERROR';
+
+    public const STATUS_CANCELLED = 'CANCELADO';
+
+    public const STATUS_CONFIRMED = 'CONFIRMADO';
 
     public function __construct(
         private readonly ImportFileService $files,
@@ -26,6 +43,8 @@ final class SearchImportPreviewService
         private readonly SearchDatasetCatalogService $datasets,
         private readonly SearchSourceCatalogService $sources,
         private readonly Store $session,
+        private readonly ?EtlEngineResolver $engines = null,
+        private readonly ?EtlProcessRunner $runner = null,
     ) {}
 
     public function create(
@@ -51,6 +70,10 @@ final class SearchImportPreviewService
         $token = Str::uuid()->toString();
         $storedPath = "search-previews/{$user->getAuthIdentifier()}/{$token}.{$metadata->extension}";
         $this->files->storeFromPath($sourcePath, $storedPath);
+
+        if ($this->shouldUseAsyncRustPreview($dataset)) {
+            return $this->enqueueAsyncRustPreview($token, $storedPath, $metadata, $dataset, $source, $refreshMode, $user);
+        }
 
         try {
             $expectedMapping = $definition->suggest($definition->expectedHeaders());
@@ -87,30 +110,201 @@ final class SearchImportPreviewService
             $this->session->put(self::SESSION_PREFIX.$token, $preview->toSession());
 
             return $preview;
-        } catch (\Throwable $exception) {
+        } catch (Throwable $exception) {
             $this->files->delete($storedPath);
             throw $exception;
         }
     }
 
-    public function get(string $token, User $user): SearchImportPreview
+    /**
+     * Inspect async preview state (for polling and rendering pending/processing/error/ready views).
+     *
+     * @return array{async: bool, status: string, token: string, dataset_code: string, source_code: string, refresh_mode: string, original_name: string, sample_row_count: int, truncated: bool, duration_seconds: ?float, error_message: ?string, preview: ?SearchImportPreview}|null
+     */
+    public function getState(string $token, User $user): ?array
     {
-        $values = $this->session->get(self::SESSION_PREFIX.$token);
-        if (! is_array($values)) {
-            throw new InvalidImportFile('El preview no existe o ya expiró.');
+        $sessionValues = $this->session->get(self::SESSION_PREFIX.$token);
+        if (is_array($sessionValues)) {
+            $preview = $this->get($token, $user);
+
+            return [
+                'async' => false,
+                'status' => self::STATUS_READY,
+                'token' => $preview->token,
+                'dataset_code' => $preview->datasetCode,
+                'source_code' => $preview->sourceCode,
+                'refresh_mode' => $preview->refreshMode,
+                'original_name' => $preview->metadata->originalName,
+                'sample_row_count' => count($preview->rows),
+                'truncated' => false,
+                'duration_seconds' => null,
+                'error_message' => null,
+                'preview' => $preview,
+            ];
         }
-        $preview = SearchImportPreview::fromSession($values);
-        if ($preview->userId !== (int) $user->getAuthIdentifier() || now('UTC')->isAfter($preview->expiresAt)) {
-            $this->forget($preview);
+
+        $record = $this->findAsyncRecord($token);
+        if ($record === null) {
+            return null;
+        }
+
+        if ((int) $record->user_id !== (int) $user->getAuthIdentifier()) {
             throw new InvalidImportFile('El preview no existe o ya expiró.');
         }
 
-        return $preview;
+        if (now('UTC')->isAfter($record->expires_at)) {
+            $this->cleanupAsyncRecord($record, self::STATUS_CANCELLED);
+            throw new InvalidImportFile('El preview no existe o ya expiró.');
+        }
+
+        if (in_array((string) $record->status, [self::STATUS_CANCELLED, self::STATUS_CONFIRMED], true)) {
+            throw new InvalidImportFile('El preview no existe o ya expiró.');
+        }
+
+        $preview = (string) $record->status === self::STATUS_READY
+            ? $this->hydrateAsyncPreview($record)
+            : null;
+
+        return [
+            'async' => true,
+            'status' => (string) $record->status,
+            'token' => (string) $record->token,
+            'dataset_code' => (string) $record->dataset_code,
+            'source_code' => (string) $record->source_code,
+            'refresh_mode' => (string) $record->refresh_mode,
+            'original_name' => (string) $record->original_name,
+            'sample_row_count' => (int) ($record->sample_row_count ?? 0),
+            'truncated' => (bool) ($record->truncated ?? false),
+            'duration_seconds' => $record->duration_seconds !== null ? (float) $record->duration_seconds : null,
+            'error_message' => $record->error_message !== null ? (string) $record->error_message : null,
+            'preview' => $preview,
+        ];
+    }
+
+    public function get(string $token, User $user): SearchImportPreview
+    {
+        $values = $this->session->get(self::SESSION_PREFIX.$token);
+        if (is_array($values)) {
+            $preview = SearchImportPreview::fromSession($values);
+            if ($preview->userId !== (int) $user->getAuthIdentifier() || now('UTC')->isAfter($preview->expiresAt)) {
+                $this->forget($preview);
+                throw new InvalidImportFile('El preview no existe o ya expiró.');
+            }
+
+            return $preview;
+        }
+
+        $record = $this->findAsyncRecord($token);
+        if ($record === null || (int) $record->user_id !== (int) $user->getAuthIdentifier()) {
+            throw new InvalidImportFile('El preview no existe o ya expiró.');
+        }
+
+        if (now('UTC')->isAfter($record->expires_at)) {
+            $this->cleanupAsyncRecord($record, self::STATUS_CANCELLED);
+            throw new InvalidImportFile('El preview no existe o ya expiró.');
+        }
+
+        if ((string) $record->status !== self::STATUS_READY) {
+            throw new InvalidImportFile('El preview aún no está listo para confirmar.');
+        }
+
+        return $this->hydrateAsyncPreview($record);
+    }
+
+    public function processAsyncPreview(string $token): void
+    {
+        $connection = $this->controlConnection();
+        if (! $this->asyncTableExists($connection)) {
+            return;
+        }
+
+        $claimed = $connection->table('search_import_previews')
+            ->where('token', $token)
+            ->where('status', self::STATUS_PENDING)
+            ->update([
+                'status' => self::STATUS_PROCESSING,
+                'updated_at' => now('UTC')->format('Y-m-d H:i:s'),
+            ]);
+
+        if ($claimed !== 1) {
+            return;
+        }
+
+        $record = $connection->table('search_import_previews')->where('token', $token)->first();
+        if ($record === null) {
+            return;
+        }
+
+        try {
+            $dataset = DatasetCode::from((string) $record->dataset_code);
+            $definition = $this->definitions->resolve($dataset);
+            $path = $this->files->disk()->path((string) $record->stored_path);
+            $limit = (int) config('imports.search.preview_rows', 20);
+            $runner = $this->runner ?? app(EtlProcessRunner::class);
+            $result = $runner->runPreview($path, (string) $record->extension, $limit);
+            $suggested = $definition->suggest($result['headers']);
+
+            $connection->table('search_import_previews')
+                ->where('token', $token)
+                ->where('status', self::STATUS_PROCESSING)
+                ->update([
+                    'status' => self::STATUS_READY,
+                    'headers_json' => json_encode($result['headers'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                    'rows_json' => json_encode($result['rows'], JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                    'suggested_mapping_json' => json_encode($suggested, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE),
+                    'sample_row_count' => $result['sample_row_count'],
+                    'empty_rows_skipped' => $result['empty_rows_skipped'],
+                    'truncated' => $result['truncated'],
+                    'duration_seconds' => $result['duration_seconds'],
+                    'error_message' => null,
+                    'updated_at' => now('UTC')->format('Y-m-d H:i:s'),
+                ]);
+        } catch (Throwable $exception) {
+            $message = $exception instanceof InvalidImportFile
+                ? $exception->getMessage()
+                : 'No fue posible leer el archivo para generar el preview.';
+
+            $this->markAsyncPreviewFailed($token, $message);
+        }
+    }
+
+    public function markAsyncPreviewFailed(string $token, string $message): void
+    {
+        $connection = $this->controlConnection();
+        if (! $this->asyncTableExists($connection)) {
+            return;
+        }
+
+        $connection->table('search_import_previews')
+            ->where('token', $token)
+            ->whereIn('status', [self::STATUS_PENDING, self::STATUS_PROCESSING])
+            ->update([
+                'status' => self::STATUS_ERROR,
+                'error_message' => Str::limit($message, 500, ''),
+                'updated_at' => now('UTC')->format('Y-m-d H:i:s'),
+            ]);
+    }
+
+    public function cancelAsync(string $token, User $user): bool
+    {
+        $record = $this->findAsyncRecord($token);
+        if ($record === null || (int) $record->user_id !== (int) $user->getAuthIdentifier()) {
+            return false;
+        }
+
+        $this->cleanupAsyncRecord($record, self::STATUS_CANCELLED);
+
+        return true;
     }
 
     /** @param array<string, string> $mapping */
     public function analyze(SearchImportPreview $preview, array $mapping): ?SearchImportPreviewAnalysis
     {
+        $definition = $this->definitions->resolve(DatasetCode::from($preview->datasetCode));
+        if (! $definition->requiresFullPreviewAnalysis()) {
+            return null;
+        }
+
         if ($preview->analysis !== null && $mapping === $preview->suggestedMapping) {
             return $preview->analysis;
         }
@@ -121,6 +315,15 @@ final class SearchImportPreviewService
     public function forget(SearchImportPreview $preview, bool $deleteFile = true): void
     {
         $this->session->forget(self::SESSION_PREFIX.$preview->token);
+        $connection = $this->controlConnection();
+        if ($this->asyncTableExists($connection)) {
+            $connection->table('search_import_previews')
+                ->where('token', $preview->token)
+                ->update([
+                    'status' => $deleteFile ? self::STATUS_CANCELLED : self::STATUS_CONFIRMED,
+                    'updated_at' => now('UTC')->format('Y-m-d H:i:s'),
+                ]);
+        }
         if ($deleteFile) {
             $this->files->delete($preview->storedPath);
         }
@@ -161,6 +364,150 @@ final class SearchImportPreviewService
                 }
             },
         );
+    }
+
+    private function shouldUseAsyncRustPreview(DatasetCode $dataset): bool
+    {
+        if ($dataset !== DatasetCode::Personas) {
+            return false;
+        }
+
+        $engines = $this->engines ?? new EtlEngineResolver;
+        if (! $engines->usesRustForDataset($dataset)) {
+            return false;
+        }
+
+        return $this->asyncTableExists($this->controlConnection());
+    }
+
+    private function enqueueAsyncRustPreview(
+        string $token,
+        string $storedPath,
+        ImportFileMetadata $metadata,
+        DatasetCode $dataset,
+        SearchSourceCode $source,
+        RefreshMode $refreshMode,
+        User $user,
+    ): SearchImportPreview {
+        $now = now('UTC');
+        $expiresAt = $now->copy()->addMinutes((int) config('imports.search.preview_ttl_minutes', 30));
+
+        try {
+            $this->controlConnection()->table('search_import_previews')->insert([
+                'token' => $token,
+                'user_id' => (int) $user->getAuthIdentifier(),
+                'dataset_code' => $dataset->value,
+                'source_code' => $source->value,
+                'refresh_mode' => $refreshMode->value,
+                'origin' => ImportOrigin::Historical->value,
+                'status' => self::STATUS_PENDING,
+                'stored_path' => $storedPath,
+                'original_name' => $metadata->originalName,
+                'extension' => $metadata->extension,
+                'mime_type' => $metadata->mimeType,
+                'size_bytes' => $metadata->size,
+                'sha256' => $metadata->sha256,
+                'headers_json' => null,
+                'rows_json' => null,
+                'suggested_mapping_json' => null,
+                'sample_row_count' => 0,
+                'empty_rows_skipped' => 0,
+                'truncated' => false,
+                'duration_seconds' => null,
+                'error_message' => null,
+                'expires_at' => $expiresAt->format('Y-m-d H:i:s'),
+                'created_at' => $now->format('Y-m-d H:i:s'),
+                'updated_at' => $now->format('Y-m-d H:i:s'),
+            ]);
+
+            GenerateSearchPreview::dispatch($token);
+        } catch (Throwable $exception) {
+            $this->files->delete($storedPath);
+            throw $exception;
+        }
+
+        return new SearchImportPreview(
+            token: $token,
+            userId: (int) $user->getAuthIdentifier(),
+            datasetCode: $dataset->value,
+            sourceCode: $source->value,
+            refreshMode: $refreshMode->value,
+            origin: ImportOrigin::Historical->value,
+            storedPath: $storedPath,
+            metadata: $metadata,
+            headers: [],
+            rows: [],
+            suggestedMapping: [],
+            expiresAt: $expiresAt->toIso8601String(),
+            analysis: null,
+        );
+    }
+
+    private function findAsyncRecord(string $token): ?object
+    {
+        $connection = $this->controlConnection();
+        if (! $this->asyncTableExists($connection)) {
+            return null;
+        }
+
+        return $connection->table('search_import_previews')->where('token', $token)->first();
+    }
+
+    private function cleanupAsyncRecord(object $record, string $finalStatus): void
+    {
+        $this->controlConnection()->table('search_import_previews')
+            ->where('token', (string) $record->token)
+            ->update([
+                'status' => $finalStatus,
+                'updated_at' => now('UTC')->format('Y-m-d H:i:s'),
+            ]);
+
+        if (isset($record->stored_path) && is_string($record->stored_path) && $record->stored_path !== '') {
+            $this->files->delete($record->stored_path);
+        }
+    }
+
+    private function hydrateAsyncPreview(object $record): SearchImportPreview
+    {
+        $headers = is_string($record->headers_json) ? json_decode($record->headers_json, true) : [];
+        $rows = is_string($record->rows_json) ? json_decode($record->rows_json, true) : [];
+        $suggested = is_string($record->suggested_mapping_json) ? json_decode($record->suggested_mapping_json, true) : [];
+
+        return new SearchImportPreview(
+            token: (string) $record->token,
+            userId: (int) $record->user_id,
+            datasetCode: (string) $record->dataset_code,
+            sourceCode: (string) $record->source_code,
+            refreshMode: (string) $record->refresh_mode,
+            origin: (string) $record->origin,
+            storedPath: (string) $record->stored_path,
+            metadata: new ImportFileMetadata(
+                originalName: (string) $record->original_name,
+                extension: (string) $record->extension,
+                mimeType: (string) $record->mime_type,
+                size: (int) $record->size_bytes,
+                sha256: (string) $record->sha256,
+            ),
+            headers: is_array($headers) ? array_values($headers) : [],
+            rows: is_array($rows) ? array_values($rows) : [],
+            suggestedMapping: is_array($suggested) ? $suggested : [],
+            expiresAt: (string) $record->expires_at,
+            analysis: null,
+        );
+    }
+
+    private function controlConnection(): ConnectionInterface
+    {
+        return DB::connection((string) config('imports.search.control_connection', config('imports.connection')));
+    }
+
+    private function asyncTableExists(ConnectionInterface $connection): bool
+    {
+        try {
+            return Schema::connection($connection->getName())->hasTable('search_import_previews');
+        } catch (Throwable) {
+            return false;
+        }
     }
 
     /**

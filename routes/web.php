@@ -36,6 +36,12 @@ Route::middleware(['auth', 'active'])->group(function (): void {
             Route::get('/search/preview/{token}', [SearchImportController::class, 'show'])
                 ->whereUuid('token')
                 ->name('search.preview.show');
+            Route::get('/search/preview/{token}/estado', [SearchImportController::class, 'status'])
+                ->whereUuid('token')
+                ->name('search.preview.status');
+            Route::post('/search/preview/{token}/cancelar', [SearchImportController::class, 'cancel'])
+                ->whereUuid('token')
+                ->name('search.preview.cancel');
             Route::get('/search/preview/{token}/errores', [SearchImportController::class, 'downloadErrors'])
                 ->whereUuid('token')
                 ->name('search.preview.errors');

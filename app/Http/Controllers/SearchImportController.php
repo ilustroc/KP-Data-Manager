@@ -16,6 +16,7 @@ use App\Services\Imports\SearchImportConfigurationException;
 use App\Services\Imports\SearchImportDefinitionRegistry;
 use App\Services\Imports\SearchImportPreviewService;
 use App\Services\Imports\SearchImportRegistrationService;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\View\View;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -48,17 +49,63 @@ final class SearchImportController extends Controller
         SearchImportDefinitionRegistry $definitions,
     ): View|RedirectResponse {
         try {
-            $preview = $previews->get($token, request()->user());
+            $state = $previews->getState($token, request()->user());
         } catch (InvalidImportFile $exception) {
             return redirect()->route('imports.create')->withErrors(['archivo' => $exception->getMessage()]);
         }
 
-        $definition = $definitions->resolve(DatasetCode::from($preview->datasetCode));
+        if ($state === null) {
+            return redirect()->route('imports.create')->withErrors(['archivo' => 'El preview no existe o ya expiró.']);
+        }
+
+        $definition = $definitions->resolve(DatasetCode::from($state['dataset_code']));
 
         return view('imports.search-preview', [
-            'preview' => $preview,
+            'preview' => $state['preview'],
+            'previewState' => $state,
             'fields' => $definition->fields(),
         ]);
+    }
+
+    public function status(
+        string $token,
+        SearchImportPreviewService $previews,
+    ): JsonResponse {
+        try {
+            $state = $previews->getState($token, request()->user());
+        } catch (InvalidImportFile $exception) {
+            return response()->json([
+                'status' => 'EXPIRADO',
+                'error_message' => $exception->getMessage(),
+            ], 404);
+        }
+
+        if ($state === null) {
+            return response()->json([
+                'status' => 'EXPIRADO',
+                'error_message' => 'El preview no existe o ya expiró.',
+            ], 404);
+        }
+
+        return response()->json([
+            'token' => $state['token'],
+            'status' => $state['status'],
+            'dataset_code' => $state['dataset_code'],
+            'sample_row_count' => $state['sample_row_count'],
+            'truncated' => $state['truncated'],
+            'duration_seconds' => $state['duration_seconds'],
+            'error_message' => $state['error_message'],
+        ]);
+    }
+
+    public function cancel(
+        string $token,
+        SearchImportPreviewService $previews,
+    ): RedirectResponse {
+        $previews->cancelAsync($token, request()->user());
+
+        return redirect()->route('imports.create')
+            ->with('status', 'La solicitud de preview fue cancelada y el archivo temporal fue eliminado.');
     }
 
     public function confirm(
