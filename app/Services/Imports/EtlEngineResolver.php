@@ -65,7 +65,7 @@ final class EtlEngineResolver
                 ->where('batch_id', $batchId)
                 ->first();
         } catch (Throwable $exception) {
-            Log::error('No fue posible determinar el motor ETL persistido para el batch.', [
+            Log::warning('No fue posible determinar el motor ETL persistido para el batch.', [
                 'batch_id' => $batchId,
                 'exception_type' => $exception::class,
             ]);

@@ -3,6 +3,7 @@
 namespace App\Console\Commands;
 
 use App\Services\Imports\EtlProcessRunner;
+use App\Services\Imports\EtlProcessStartFailed;
 use App\Services\Imports\ImportBatchProcessingService;
 use Illuminate\Console\Command;
 use Illuminate\Database\QueryException;
@@ -31,8 +32,15 @@ class RecoverSearchPublish extends Command
             return self::FAILURE;
         }
 
-        $result = $runner->runPublishOnly($batchId);
-        if (! $result->successful()) {
+        $failed = false;
+        try {
+            $result = $runner->runPublishOnly($batchId);
+            $failed = ! $result->successful();
+        } catch (EtlProcessStartFailed) {
+            $failed = true;
+        }
+
+        if ($failed) {
             try {
                 $batches->markSearchRecoveryFailureIfProcessing($batchId);
             } catch (Throwable $exception) {
