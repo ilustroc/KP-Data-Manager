@@ -47,3 +47,34 @@ Datos exactos capturados en `docs/rust-migration/benchmark_results.json` mediant
 - **Eliminar 504 en `/cargas/search/preview`:** Cumplido por doble vía: arquitectura asíncrona (el HTTP POST solo guarda y encola) + lectura Rust early-stop en **0.042 s** para 232,000 filas XLSX (objetivo < 10 s).
 - **Cero divergencias funcionales frente a Python:** Cumplido (100% paridad verificada en MySQL 8.0.46).
 - **Memoria acotada:** Lector XLSX streaming sin cargar el workbook completo; la medición RSS exacta en Linux (`VmHWM` desde `/proc/self/status`) se emite automáticamente en cada ejecución sobre Ubuntu 24.04.
+
+## 4. Validación real en Linux `x86_64` con límite de 2 GB RAM / 4 GB swap (`benchmark_linux_vps_results.json`)
+
+Ejecutado dentro de contenedor Linux `x86_64` (`--memory=2g --memory-swap=4g`) contra MySQL 8.0.46 usando archivos XLSX con `sharedStrings.xml` realistas (DNIs únicos con ceros iniciales + 100,000 direcciones extensas únicas con Unicode) y CSV equivalentes.
+
+### 4.1 Rendimiento del lector (`preview` y `validate`) con pico RSS real (`VmHWM`)
+
+| Filas | Formato | Tamaño | Preview (s) | Preview Pico RSS | Validate (s) | Validate filas/s | Validate Pico RSS |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 232,000 | CSV | 39.30 MB | **0.0068 s** | **4.17 MB** | **1.87 s** | 124,058 filas/s | **30.06 MB** |
+| **232,000** | **XLSX** | **13.57 MB** | **0.0554 s** | **4.53 MB** | **2.66 s** | **87,274 filas/s** | **54.26 MB** |
+| 500,000 | CSV | 84.83 MB | **0.0098 s** | **4.35 MB** | **4.36 s** | 114,792 filas/s | **55.60 MB** |
+| **500,000** | **XLSX** | **28.93 MB** | **0.0938 s** | **4.64 MB** | **5.83 s** | **85,821 filas/s** | **94.24 MB** |
+| 1,000,000 | CSV | 169.76 MB | **0.0055 s** | **4.27 MB** | **7.32 s** | 136,552 filas/s | **107.19 MB** |
+| **1,000,000** | **XLSX** | **57.58 MB** | **0.1975 s** | **4.55 MB** | **12.11 s** | **82,562 filas/s** | **172.55 MB** |
+
+### 4.2 Importación completa E2E en MySQL 8.0.46 (232,000 personas XLSX)
+
+- **Tiempo total E2E (Bronze + Silver + Scope + Gold + Validación de integridad + Commit):** **51.20 s** (**4,531.5 filas/s**)
+- **Pico RSS real (`VmHWM`) del proceso Rust `kpdm-etl`:** **49.87 MB** *(muy por debajo del objetivo de 128–256 MB para un VPS de 2 GB)*
+- **Integridad verificada:** `bronze_count = 232,000`, `silver_count = 232,000`, `gold_count = 232,000`, `estado = 'COMPLETADO'`.
+- **Desglose por fase:**
+  - `parse_normalize`: **3.61 s** (64,315 filas/s)
+  - `dedup_lookup`: **2.82 s**
+  - `bronze_insert`: **15.57 s** (14,897 filas/s)
+  - `bronze_id_lookup`: **1.53 s**
+  - `silver_insert`: **10.47 s** (22,150 filas/s)
+  - `scope_lookup` + `scope_insert`: **2.70 s** + **4.33 s**
+  - `gold_insert`: **6.84 s** (33,905 filas/s)
+  - `integrity_validation`: **1.55 s**
+  - `commit`: **1.37 s**

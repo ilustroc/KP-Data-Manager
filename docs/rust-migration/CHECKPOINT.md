@@ -14,4 +14,4 @@
 | Fase 02 — Migración PERSONAS + Preview asíncrono + Laravel | **COMPLETADA** | `EtlEngineResolver`, `EtlProcessRunner` Rust/Python, `GenerateSearchPreview`, migración `search_import_previews`, polling UI, Pint OK, 357/358 PHPUnit OK (1 skipped; 1 requiere `npm run build` en worktree limpio) |
 | Pruebas de Paridad Python vs. Rust (MySQL 8.0.46) | **COMPLETADA** | 100% paridad en `FULL_REPLACE` CSV, `SCOPE_REPLACE` XLSX, duplicados/errores, advisory lock y `recover-publish` |
 | Benchmarks (50k, 232k, 500k, 1M) | **COMPLETADA** | 232k XLSX preview: PHP 62.87 s → Rust 0.042 s (~1,497x); 232k XLSX validate: Python 122.74 s → Rust 5.85 s (21x) |
-| CI/CD, Runbooks y Draft PR | En curso | Workflow `.github/workflows/rust-etl-personas.yml` y runbook `06-RUNBOOK-DESPLIEGUE-Y-ROLLBACK.md` creados; listo para push y Draft PR |
+| CI/CD, Runbooks y Draft PR | **COMPLETADA** | CI corregido (`cargo-audit` bloqueante + `sha256sum --strict -c` + prueba negativa), persistencia `import_batch.etl_engine` fail-closed, PHPUnit 359/360 OK con Vite, benchmarks Linux 2 GB RAM + 232k E2E MySQL 8.0.46 (49.87 MB RSS, 51.2 s), PR Draft #9 actualizado |
