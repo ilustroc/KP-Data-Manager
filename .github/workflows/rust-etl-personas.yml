@@ -38,10 +38,10 @@ jobs:
         working-directory: etl-rust
         run: cargo test --locked
 
-      - name: Install cargo-audit (versioned)
+      - name: Install cargo-audit (CVSS 4.0 compatible)
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-audit@0.21.2
+          tool: cargo-audit
 
       - name: Security audit (cargo-audit, blocking)
         working-directory: etl-rust
