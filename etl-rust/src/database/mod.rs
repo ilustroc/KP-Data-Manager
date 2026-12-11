@@ -2,8 +2,13 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use chrono::NaiveDateTime;
-use sqlx::mysql::{MySqlConnectOptions, MySqlConnection, MySqlSslMode};
-use sqlx::{Connection, Executor, QueryBuilder, Row};
+use sqlx_core::connection::Connection;
+use sqlx_core::executor::Executor;
+use sqlx_core::query::query;
+use sqlx_core::query_builder::QueryBuilder;
+use sqlx_core::row::Row;
+use sqlx_core::sql_str::AssertSqlSafe;
+use sqlx_mysql::{MySqlConnectOptions, MySqlConnection, MySqlRow, MySqlSslMode};
 
 use crate::config::Settings;
 use crate::domain::hashing::search_publication_lock_name;
@@ -24,18 +29,20 @@ pub struct MySqlDatabase {
     pub connection_phase: &'static str,
 }
 
-fn map_sqlx_err(stage: &str, err: sqlx::Error) -> EtlError {
+fn map_sqlx_err(stage: &str, err: sqlx_core::Error) -> EtlError {
     let mut error_code = None;
     let mut retryable = false;
     match &err {
-        sqlx::Error::Database(db_err) => {
+        sqlx_core::Error::Database(db_err) => {
             if let Some(code) = db_err.code() {
                 error_code = code.parse::<u32>().ok();
             }
             // Common transient MySQL error codes: lock wait timeout (1205), deadlock (1213), server gone (2006/2013)
             retryable = matches!(error_code, Some(1205 | 1213 | 2006 | 2013));
         }
-        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut | sqlx::Error::WorkerCrashed => {
+        sqlx_core::Error::Io(_)
+        | sqlx_core::Error::PoolTimedOut
+        | sqlx_core::Error::WorkerCrashed => {
             retryable = true;
         }
         _ => {}
@@ -84,7 +91,7 @@ impl MySqlDatabase {
 
     pub async fn health_check(&mut self) -> Result<String, EtlError> {
         self.connection_phase = "execute";
-        let row = sqlx::query("SELECT VERSION() AS version")
+        let row = query("SELECT VERSION() AS version")
             .fetch_one(&mut self.conn)
             .await
             .map_err(|e| map_sqlx_err("health", e))?;
@@ -101,7 +108,7 @@ impl MySqlDatabase {
              FROM `{}`.`import_batch` WHERE batch_id = ? LIMIT 1",
             self.settings.control_database
         );
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let row = query(AssertSqlSafe(sql))
             .bind(batch_id)
             .fetch_optional(&mut self.conn)
             .await
@@ -159,7 +166,7 @@ impl MySqlDatabase {
              WHERE batch_id = ? AND estado = 'PENDIENTE'",
             self.settings.control_database
         );
-        let res = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let res = query(AssertSqlSafe(sql))
             .bind(started_at)
             .bind(batch_id)
             .execute(&mut self.conn)
@@ -184,7 +191,7 @@ impl MySqlDatabase {
              WHERE batch_id = ? AND estado = 'PROCESANDO'",
             self.settings.control_database
         );
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        query(AssertSqlSafe(sql))
             .bind(stats.file_rows)
             .bind(stats.inserted_rows)
             .bind(stats.duplicate_rows)
@@ -221,7 +228,7 @@ impl MySqlDatabase {
              ORDER BY source_position",
             self.settings.control_database
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let rows = query(AssertSqlSafe(sql))
             .bind(ds)
             .bind(src)
             .bind(ver)
@@ -570,7 +577,7 @@ impl MySqlDatabase {
              WHERE batch_id = ? AND estado = 'PROCESANDO'",
             self.settings.control_database
         );
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        query(AssertSqlSafe(sql))
             .bind(finished_at)
             .bind(finished_at)
             .bind(stats.file_rows)
@@ -606,7 +613,7 @@ impl MySqlDatabase {
              WHERE batch_id = ? AND estado IN ('PENDIENTE', 'PROCESANDO')",
             self.settings.control_database
         );
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        query(AssertSqlSafe(sql))
             .bind(finished_at)
             .bind(stats.file_rows)
             .bind(stats.inserted_rows)
@@ -635,7 +642,7 @@ impl MySqlDatabase {
              WHERE batch_id = ? AND estado = 'PROCESANDO'",
             self.settings.control_database
         );
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        query(AssertSqlSafe(sql))
             .bind(finished_at)
             .bind(batch_id)
             .execute(&mut self.conn)
@@ -662,7 +669,7 @@ impl MySqlDatabase {
              FROM `{}`.`import_batch` WHERE batch_id = ? LIMIT 1",
             self.settings.control_database
         );
-        let persisted = sqlx::query(sqlx::AssertSqlSafe(row_sql))
+        let persisted = query(AssertSqlSafe(row_sql))
             .bind(batch.batch_id)
             .fetch_optional(&mut self.conn)
             .await
@@ -728,7 +735,7 @@ impl MySqlDatabase {
              LIMIT 1",
             self.settings.control_database
         );
-        let source_row = sqlx::query(sqlx::AssertSqlSafe(src_sql))
+        let source_row = query(AssertSqlSafe(src_sql))
             .bind("PERSONAS")
             .bind(source_code)
             .fetch_optional(&mut self.conn)
@@ -868,7 +875,7 @@ impl MySqlDatabase {
                      WHERE scope.batch_id = ? AND gold.source_code = ?",
                     self.settings.gold_database, self.settings.control_database
                 );
-                let del_res = sqlx::query(sqlx::AssertSqlSafe(del_sql))
+                let del_res = query(AssertSqlSafe(del_sql))
                     .bind(batch.batch_id)
                     .bind(source_code)
                     .execute(&mut self.conn)
@@ -915,7 +922,7 @@ impl MySqlDatabase {
                     "DELETE FROM `{}`.`search_person_index` WHERE source_code = ? AND batch_id <> ?",
                     self.settings.gold_database
                 );
-                let del_res = sqlx::query(sqlx::AssertSqlSafe(del_sql))
+                let del_res = query(AssertSqlSafe(del_sql))
                     .bind(source_code)
                     .bind(batch.batch_id)
                     .execute(&mut self.conn)
@@ -983,7 +990,7 @@ impl MySqlDatabase {
                  WHERE silver.batch_id = ? AND scope.id IS NULL LIMIT 1",
                 self.settings.silver_database, self.settings.control_database
             );
-            let silver_without_scope = sqlx::query(sqlx::AssertSqlSafe(silver_without_scope_sql))
+            let silver_without_scope = query(AssertSqlSafe(silver_without_scope_sql))
                 .bind(batch.batch_id)
                 .fetch_optional(&mut self.conn)
                 .await
@@ -997,7 +1004,7 @@ impl MySqlDatabase {
                  WHERE scope.batch_id = ? AND silver.person_id IS NULL LIMIT 1",
                 self.settings.control_database, self.settings.silver_database
             );
-            let scope_without_silver = sqlx::query(sqlx::AssertSqlSafe(scope_without_silver_sql))
+            let scope_without_silver = query(AssertSqlSafe(scope_without_silver_sql))
                 .bind(batch.batch_id)
                 .fetch_optional(&mut self.conn)
                 .await
@@ -1014,7 +1021,7 @@ impl MySqlDatabase {
                 "SELECT COUNT(*) AS total FROM `{}`.`search_person_index` WHERE source_code = ? AND batch_id = ?",
                 self.settings.gold_database
             );
-            let pub_row = sqlx::query(sqlx::AssertSqlSafe(pub_count_sql))
+            let pub_row = query(AssertSqlSafe(pub_count_sql))
                 .bind(source_code)
                 .bind(batch.batch_id)
                 .fetch_one(&mut self.conn)
@@ -1043,7 +1050,7 @@ impl MySqlDatabase {
                  FROM `{}`.`import_batch` WHERE batch_id = ? FOR UPDATE",
                 self.settings.control_database
             );
-            let locked = sqlx::query(sqlx::AssertSqlSafe(lock_batch_sql))
+            let locked = query(AssertSqlSafe(lock_batch_sql))
                 .bind(batch.batch_id)
                 .fetch_optional(&mut self.conn)
                 .await
@@ -1116,7 +1123,7 @@ impl MySqlDatabase {
                  WHERE batch_id = ? AND estado {state_clause}",
                 self.settings.control_database
             );
-            let fin_res = sqlx::query(sqlx::AssertSqlSafe(fin_sql))
+            let fin_res = query(AssertSqlSafe(fin_sql))
                 .bind(published_at)
                 .bind(published_at)
                 .bind(published_at)
@@ -1204,7 +1211,7 @@ impl MySqlDatabase {
                     updated_at = VALUES(updated_at)",
             );
         }
-        sqlx::query(sqlx::AssertSqlSafe(sql))
+        query(AssertSqlSafe(sql))
             .bind(published_at)
             .bind(batch_id)
             .execute(&mut self.conn)
@@ -1232,7 +1239,7 @@ impl MySqlDatabase {
                AND source.is_active = 1{lock_clause}",
             self.settings.control_database
         );
-        let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let rows = query(AssertSqlSafe(sql))
             .bind("PERSONAS")
             .fetch_all(&mut self.conn)
             .await
@@ -1258,7 +1265,7 @@ impl MySqlDatabase {
             "SELECT 1 AS found FROM `{}`.`search_person_index` WHERE source_code <> ? LIMIT 1",
             self.settings.gold_database
         );
-        let found = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let found = query(AssertSqlSafe(sql))
             .bind(source_code)
             .fetch_optional(&mut self.conn)
             .await
@@ -1272,7 +1279,7 @@ impl MySqlDatabase {
     }
 
     async fn acquire_advisory_lock(&mut self, lock_name: &str) -> Result<(), EtlError> {
-        let row = sqlx::query("SELECT GET_LOCK(?, ?) AS lock_acquired")
+        let row = query("SELECT GET_LOCK(?, ?) AS lock_acquired")
             .bind(lock_name)
             .bind(self.settings.search_publication_lock_timeout)
             .fetch_one(&mut self.conn)
@@ -1288,7 +1295,7 @@ impl MySqlDatabase {
     }
 
     async fn release_advisory_lock(&mut self, lock_name: &str) -> Result<(), EtlError> {
-        sqlx::query("SELECT RELEASE_LOCK(?) AS lock_released")
+        query("SELECT RELEASE_LOCK(?) AS lock_released")
             .bind(lock_name)
             .execute(&mut self.conn)
             .await
@@ -1297,7 +1304,7 @@ impl MySqlDatabase {
     }
 
     async fn count_by_batch(&mut self, sql: String, batch_id: i64) -> Result<u64, EtlError> {
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let row = query(AssertSqlSafe(sql))
             .bind(batch_id)
             .fetch_one(&mut self.conn)
             .await
@@ -1311,7 +1318,7 @@ impl MySqlDatabase {
         params: &[(&str, Option<&str>, Option<i64>)],
     ) -> Result<u64, EtlError> {
         let (ds, src, bid) = params[0];
-        let row = sqlx::query(sqlx::AssertSqlSafe(sql))
+        let row = query(AssertSqlSafe(sql))
             .bind(ds)
             .bind(src.unwrap_or(""))
             .bind(bid.unwrap_or(0))
@@ -1355,11 +1362,11 @@ impl MySqlDatabase {
     }
 }
 
-fn get_string_col(row: &sqlx::mysql::MySqlRow, col: &str) -> String {
+fn get_string_col(row: &MySqlRow, col: &str) -> String {
     get_opt_string_col(row, col).unwrap_or_default()
 }
 
-fn get_opt_string_col(row: &sqlx::mysql::MySqlRow, col: &str) -> Option<String> {
+fn get_opt_string_col(row: &MySqlRow, col: &str) -> Option<String> {
     if let Ok(v) = row.try_get::<Option<String>, _>(col) {
         return v;
     }
@@ -1369,7 +1376,7 @@ fn get_opt_string_col(row: &sqlx::mysql::MySqlRow, col: &str) -> Option<String> 
     None
 }
 
-fn get_opt_i64_col(row: &sqlx::mysql::MySqlRow, col: &str) -> Option<i64> {
+fn get_opt_i64_col(row: &MySqlRow, col: &str) -> Option<i64> {
     if let Ok(v) = row.try_get::<Option<i64>, _>(col) {
         return v;
     }
@@ -1391,7 +1398,7 @@ fn get_opt_i64_col(row: &sqlx::mysql::MySqlRow, col: &str) -> Option<i64> {
     None
 }
 
-fn get_u64_col(row: &sqlx::mysql::MySqlRow, col: &str) -> u64 {
+fn get_u64_col(row: &MySqlRow, col: &str) -> u64 {
     if let Ok(v) = row.try_get::<Option<i64>, _>(col) {
         return v.unwrap_or(0).max(0) as u64;
     }
