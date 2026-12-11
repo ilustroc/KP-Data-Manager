@@ -118,7 +118,7 @@ jobs:
       - name: Install Python ETL dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r etl/requirements.txt
+          python -m pip install -r etl/requirements.txt cryptography
 
       - name: Run Python vs Rust parity suite on MySQL 8.0.46
         env:
