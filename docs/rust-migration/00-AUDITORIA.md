@@ -76,3 +76,14 @@ foreach ($sheet->getRowIterator() as $index => $row) {
    - Para `PERSONAS|BASE_PERSONAS`, debe adquirirse con `GET_LOCK(name, timeout)` y liberarse con `RELEASE_LOCK(name)` sobre la **misma sesión MySQL** dedicada.
 5. **Referencias históricas a MySQL 5.7:**
    - `README.md` todavía mencionaba MySQL 5.7.33. Se actualiza la documentación activa a MySQL 8.0.46 conservando los documentos y scripts SQL históricos intactos como antecedente técnico.
+
+## 5. Auditoría de configuración real de producción (paridad Python ↔ Rust)
+
+| Aspecto | Configuración existente (`etl/.env.example` / `.env.example`) | Compatibilidad Rust (`kpdm-etl`) |
+|---|---|---|
+| Variables DB | `ETL_DB_HOST`, `ETL_DB_PORT`, `ETL_DB_USERNAME`, `ETL_DB_PASSWORD`, `ETL_CONTROL_DATABASE`, `ETL_BRONZE_DATABASE`, `ETL_SILVER_DATABASE`, `ETL_GOLD_DATABASE` | **100% idénticas** |
+| Usuario ETL autorizado | `kp_data_manager_etl` (ejemplo oficial en `etl/.env.example`) | **Permitido** — solo se bloquean `root`, `jesus_admin` y `kp_data_manager_app` (igual que `etl/src/config.py`) |
+| Directorio privado | `ETL_IMPORT_STORAGE_ROOT=../storage/app/private/imports` | Resuelto relativo a `env_file.parent()` (cuando se pasa `--env-file`) o a `config('etl.workdir')` (`etl/`), idéntico a Python |
+| Permisos `kpdmweb` ↔ `kpdeploy` | `IMPORT_SHARED_GROUP=kpdm-imports`, `IMPORT_FILE_MODE=0640`, `IMPORT_DIRECTORY_MODE=2750` | `SearchImportPreviewService::enqueueAsyncRustPreview()` ejecuta `ImportFileAccessService::prepare($storedPath)` antes de encolar `GenerateSearchPreview` para que `kpdeploy` pueda leer el archivo subido por `kpdmweb` |
+| Cola y timeouts (`kpdm-etl.service`) | `ETL_QUEUE=etl`, `ETL_PROCESS_TIMEOUT_SECONDS=3600`, `ETL_JOB_TIMEOUT_SECONDS=3660`, `DB_QUEUE_RETRY_AFTER=3720` | `GenerateSearchPreview` usa cola `etl`, `$tries = 1`, `ShouldBeUnique`, timeout `ETL_PREVIEW_TIMEOUT_SECONDS + 30` (150 s << 3720 s) |
+| Previews pendientes, expirados y cancelados | TTL `imports.search.preview_ttl_minutes` (30 min) | `getState()` / `get()` validan ownership (`user_id`), expiración (`expires_at`, limpiando archivo temporal) y estados terminales (`CANCELADO`/`CONFIRMADO`); `POST /cancelar` elimina archivo temporal inmediatamente |

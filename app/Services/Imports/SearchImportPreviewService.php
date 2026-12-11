@@ -45,6 +45,7 @@ final class SearchImportPreviewService
         private readonly Store $session,
         private readonly ?EtlEngineResolver $engines = null,
         private readonly ?EtlProcessRunner $runner = null,
+        private readonly ?ImportFileAccessService $fileAccess = null,
     ) {}
 
     public function create(
@@ -393,6 +394,8 @@ final class SearchImportPreviewService
         $expiresAt = $now->copy()->addMinutes((int) config('imports.search.preview_ttl_minutes', 30));
 
         try {
+            ($this->fileAccess ?? app(ImportFileAccessService::class))->prepare($storedPath);
+
             $this->controlConnection()->table('search_import_previews')->insert([
                 'token' => $token,
                 'user_id' => (int) $user->getAuthIdentifier(),

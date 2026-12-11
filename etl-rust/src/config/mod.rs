@@ -71,12 +71,15 @@ impl Settings {
                 .into_owned()
         });
         let storage_root_path = PathBuf::from(storage_root_raw);
+        let base_dir = env_file
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         let storage_root = if storage_root_path.is_absolute() {
             storage_root_path
         } else {
-            env::current_dir()
-                .unwrap_or_else(|_| PathBuf::from("."))
-                .join(storage_root_path)
+            base_dir.join(storage_root_path)
         };
 
         Ok(Self {
