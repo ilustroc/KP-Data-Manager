@@ -138,6 +138,7 @@ class RustSearchPhase03Test extends TestCase
         $response = $this->actingAs($user)->post(route('imports.search.confirm'), [
             'token' => $token,
             'mapping' => $changedMapping,
+            'confirmacion' => '1',
         ]);
 
         $response->assertRedirect(route('imports.search.preview.show', $token));

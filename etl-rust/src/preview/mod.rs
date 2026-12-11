@@ -408,7 +408,16 @@ pub fn analyze_search_preview(
 
         if let Some(ref d) = doc_raw {
             if is_valid_dni(d) || matches!(dataset, SearchDataset::Familia) {
-                unique_documents.insert(CompactDocKey::from_str(d));
+                let doc_key = CompactDocKey::from_str(d);
+                if matches!(
+                    dataset,
+                    SearchDataset::SbsResumen
+                        | SearchDataset::SbsDetalle
+                        | SearchDataset::LaboralEssalud
+                ) {
+                    scope_documents.insert(doc_key.clone());
+                }
+                unique_documents.insert(doc_key);
             }
         }
 
