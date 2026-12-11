@@ -263,6 +263,7 @@ pub fn analyze_search_preview(
 
     let mut sample_rows: Vec<Vec<Option<String>>> = Vec::with_capacity(sample_limit);
     let mut total_rows: u64 = 0;
+    let mut publishable_rows: u64 = 0;
     let mut invalid_rows: u64 = 0;
     let mut unique_documents: HashSet<CompactDocKey> = HashSet::new();
     let mut unique_phones: HashSet<u32> = HashSet::new();
@@ -530,7 +531,9 @@ pub fn analyze_search_preview(
         // Dedup check using exact compact key
         let dkey = compact_dedup_key(&rec);
         match dataset.dedup_policy() {
-            DedupPolicy::None => {}
+            DedupPolicy::None => {
+                publishable_rows += 1;
+            }
             DedupPolicy::ErrorOnDocumentPhone => {
                 if !seen_dedup_keys.insert(dkey) {
                     invalid_rows += 1;
@@ -548,6 +551,8 @@ pub fn analyze_search_preview(
                         "DUPLICATE_DOCUMENT_PHONE",
                         &val,
                     )?;
+                } else {
+                    publishable_rows += 1;
                 }
             }
             DedupPolicy::ErrorOnDocument => {
@@ -561,6 +566,8 @@ pub fn analyze_search_preview(
                         "DUPLICATE_DOCUMENT",
                         doc_raw.as_deref().unwrap_or(""),
                     )?;
+                } else {
+                    publishable_rows += 1;
                 }
             }
             DedupPolicy::SilentSkipRecordHash => {
@@ -575,6 +582,8 @@ pub fn analyze_search_preview(
                         "registro",
                         "DUPLICATE_EXACT",
                     );
+                } else {
+                    publishable_rows += 1;
                 }
             }
         }
@@ -620,7 +629,7 @@ pub fn analyze_search_preview(
         _ => {}
     }
 
-    let valid_rows = total_rows.saturating_sub(invalid_rows);
+    let valid_rows = publishable_rows;
     let sample_row_count = sample_rows.len();
     let truncated = total_rows as usize > sample_row_count;
 

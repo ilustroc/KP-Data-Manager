@@ -449,7 +449,7 @@ fn laboral_essalud_and_full_analyze_preview_with_errors_csv() {
     .unwrap();
 
     assert_eq!(out.analysis.total_rows, 3);
-    assert_eq!(out.analysis.valid_rows, 2);
+    assert_eq!(out.analysis.valid_rows, 1);
     assert_eq!(out.analysis.invalid_rows, 1);
     assert_eq!(out.analysis.metrics.get("duplicates_exact"), Some(&1));
     assert_eq!(out.analysis.metrics.get("periods"), Some(&1));

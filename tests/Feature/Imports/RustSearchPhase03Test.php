@@ -70,7 +70,7 @@ class RustSearchPhase03Test extends TestCase
         Queue::fake();
         Process::fake();
 
-        $user = User::factory()->create();
+        $user = User::factory()->operator()->create();
         $token = Str::uuid()->toString();
         $storedPath = "search-previews/{$user->id}/{$token}.csv";
         $oldErrCsv = "search-previews/{$user->id}/{$token}.g1.errors.csv";
@@ -169,8 +169,8 @@ class RustSearchPhase03Test extends TestCase
     {
         Queue::fake();
 
-        $owner = User::factory()->create();
-        $otherUser = User::factory()->create();
+        $owner = User::factory()->operator()->create();
+        $otherUser = User::factory()->operator()->create();
         $token = Str::uuid()->toString();
         $storedPath = "search-previews/{$owner->id}/{$token}.csv";
         $csvBody = "DOCUMENTO,TELEFONO,OPERADOR,FECHA DATA\nBAD,987654321,CLARO,2026-09-01\n";
@@ -241,7 +241,7 @@ class RustSearchPhase03Test extends TestCase
 
     public function test_double_confirmation_and_altered_file_sha256_are_blocked(): void
     {
-        $user = User::factory()->create();
+        $user = User::factory()->operator()->create();
         $token = Str::uuid()->toString();
         $storedPath = "search-previews/{$user->id}/{$token}.csv";
         $csvBody = "DOCUMENTO,CORREO_ORIGINAL\n00012345,test@example.com\n";
