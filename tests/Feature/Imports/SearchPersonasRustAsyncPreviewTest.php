@@ -8,6 +8,7 @@ use App\Jobs\ProcessImportBatch;
 use App\Models\User;
 use App\Services\Imports\EtlEngineResolver;
 use App\Services\Imports\EtlProcessRunner;
+use App\Services\Imports\EtlProcessStartFailed;
 use App\Services\Imports\SearchImportPreviewService;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Process\PendingProcess;
@@ -86,6 +87,7 @@ class SearchPersonasRustAsyncPreviewTest extends ImportFeatureTestCase
                 'dataset_code' => 'PERSONAS',
                 'source_code' => 'BASE_PERSONAS',
                 'refresh_mode' => 'FULL_REPLACE',
+                'etl_engine' => EtlEngineResolver::ENGINE_RUST,
                 'origen' => 'HISTORICO',
                 'archivo' => 'personas.csv',
                 'fecha_inicio' => now('UTC')->format('Y-m-d H:i:s'),
@@ -100,6 +102,9 @@ class SearchPersonasRustAsyncPreviewTest extends ImportFeatureTestCase
         Process::fake([
             '*' => Process::result('{"event":"worker_completed"}', exitCode: 0),
         ]);
+
+        // Even if the feature flag is turned OFF later, the persisted Rust batch MUST still use Rust!
+        config(['etl.rust_personas_enabled' => false]);
 
         $runner = new EtlProcessRunner;
         $result = $runner->run((int) $batchId);
@@ -120,6 +125,77 @@ class SearchPersonasRustAsyncPreviewTest extends ImportFeatureTestCase
             '--batch-id',
             (string) $batchId,
         ] && $p->environment === []);
+    }
+
+    public function test_persisted_engine_preserves_historical_python_and_fails_closed_on_db_error(): void
+    {
+        $resolver = new EtlEngineResolver;
+        config(['etl.rust_personas_enabled' => true]);
+
+        // Historical batch (etl_engine = null) stays Python even when Rust flag is ON
+        $historicalId = (int) DB::connection(config('imports.connection'))
+            ->table(config('imports.table'))
+            ->insertGetId([
+                'tipo' => 'SEARCH',
+                'dataset_code' => 'PERSONAS',
+                'source_code' => 'BASE_PERSONAS',
+                'refresh_mode' => 'FULL_REPLACE',
+                'etl_engine' => null,
+                'origen' => 'HISTORICO',
+                'archivo' => 'old_personas.csv',
+                'fecha_inicio' => now('UTC')->format('Y-m-d H:i:s'),
+                'estado' => 'COMPLETADO',
+                'filas_archivo' => 0,
+                'filas_insertadas' => 0,
+                'filas_duplicadas' => 0,
+                'filas_error' => 0,
+                'usuario' => 'user:1',
+            ], 'batch_id');
+        $this->assertSame(EtlEngineResolver::ENGINE_PYTHON, $resolver->forBatch($historicalId));
+
+        // Invalid persisted engine fails closed
+        $corruptId = (int) DB::connection(config('imports.connection'))
+            ->table(config('imports.table'))
+            ->insertGetId([
+                'tipo' => 'SEARCH',
+                'dataset_code' => 'PERSONAS',
+                'source_code' => 'BASE_PERSONAS',
+                'refresh_mode' => 'FULL_REPLACE',
+                'etl_engine' => 'invalid_engine',
+                'origen' => 'HISTORICO',
+                'archivo' => 'bad.csv',
+                'fecha_inicio' => now('UTC')->format('Y-m-d H:i:s'),
+                'estado' => 'PENDIENTE',
+                'filas_archivo' => 0,
+                'filas_insertadas' => 0,
+                'filas_duplicadas' => 0,
+                'filas_error' => 0,
+                'usuario' => 'user:1',
+            ], 'batch_id');
+
+        try {
+            $resolver->forBatch($corruptId);
+            $this->fail('Debía rechazar un valor de etl_engine inválido.');
+        } catch (EtlProcessStartFailed $exception) {
+            $this->assertSame('El motor ETL registrado en el batch no es válido.', $exception->getMessage());
+        }
+
+        // Missing batch fails closed (never falls back to Python)
+        try {
+            $resolver->forBatch(999999);
+            $this->fail('Debía fallar si el batch no existe.');
+        } catch (EtlProcessStartFailed $exception) {
+            $this->assertStringContainsString('el batch no existe', $exception->getMessage());
+        }
+
+        // Database connection error fails closed (never falls back to Python)
+        config(['imports.connection' => 'non_existent_connection']);
+        try {
+            $resolver->forBatch($historicalId);
+            $this->fail('Debía fallar cerrado ante error de conexión MySQL.');
+        } catch (EtlProcessStartFailed $exception) {
+            $this->assertStringContainsString('motor ETL del batch', $exception->getMessage());
+        }
     }
 
     public function test_async_personas_preview_enqueues_job_polls_protects_ownership_and_confirms(): void
@@ -214,6 +290,11 @@ class SearchPersonasRustAsyncPreviewTest extends ImportFeatureTestCase
 
         $confirmResponse->assertRedirect();
         Queue::assertPushed(ProcessImportBatch::class);
+        $registeredEngine = DB::connection(config('imports.connection'))
+            ->table(config('imports.table'))
+            ->orderByDesc('batch_id')
+            ->value('etl_engine');
+        $this->assertSame(EtlEngineResolver::ENGINE_RUST, $registeredEngine);
     }
 
     public function test_async_personas_preview_can_be_cancelled(): void

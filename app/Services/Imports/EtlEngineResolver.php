@@ -4,6 +4,8 @@ namespace App\Services\Imports;
 
 use App\DatasetCode;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Schema;
 use Throwable;
 
 final class EtlEngineResolver
@@ -12,15 +14,18 @@ final class EtlEngineResolver
 
     public const ENGINE_RUST = 'rust';
 
+    /**
+     * @var list<string>
+     */
+    public const VALID_ENGINES = [
+        self::ENGINE_PYTHON,
+        self::ENGINE_RUST,
+    ];
+
     public function forDataset(DatasetCode|string|null $dataset): string
     {
         $code = $dataset instanceof DatasetCode ? $dataset->value : strtoupper(trim((string) $dataset));
         if ($code === DatasetCode::Personas->value && $this->isRustPersonasEnabled()) {
-            return self::ENGINE_RUST;
-        }
-
-        $configured = config("etl.engines.{$code}");
-        if ($code === DatasetCode::Personas->value && $configured === self::ENGINE_RUST) {
             return self::ENGINE_RUST;
         }
 
@@ -32,31 +37,72 @@ final class EtlEngineResolver
         return $this->forDataset($dataset) === self::ENGINE_RUST;
     }
 
+    /**
+     * Resolve the persisted ETL engine for an existing batch (fail-closed).
+     *
+     * Rules:
+     * - Never depends on the current feature flag for already-registered batches.
+     * - Historical batches with etl_engine = NULL resolve to 'python'.
+     * - Batches persisted with 'rust' keep 'rust' even if ETL_RUST_PERSONAS_ENABLED is later disabled.
+     * - Batches persisted with 'python' keep 'python' even if ETL_RUST_PERSONAS_ENABLED is later enabled.
+     * - Database errors, missing batches, or unrecognized engine values abort execution (never fall back to Python).
+     */
     public function forBatch(int $batchId): string
     {
-        if (! $this->isRustPersonasEnabled()) {
-            return self::ENGINE_PYTHON;
-        }
+        $connectionName = (string) config('imports.connection');
+        $table = (string) config('imports.table');
 
         try {
-            $batch = DB::connection(config('imports.connection'))
-                ->table(config('imports.table'))
-                ->select(['tipo', 'dataset_code'])
+            $connection = DB::connection($connectionName);
+            $hasEngineColumn = Schema::connection($connectionName)->hasColumn($table, 'etl_engine');
+            $columns = $hasEngineColumn
+                ? ['batch_id', 'tipo', 'dataset_code', 'etl_engine']
+                : ['batch_id', 'tipo', 'dataset_code'];
+
+            $batch = $connection
+                ->table($table)
+                ->select($columns)
                 ->where('batch_id', $batchId)
                 ->first();
-        } catch (Throwable) {
-            return self::ENGINE_PYTHON;
+        } catch (Throwable $exception) {
+            Log::error('No fue posible determinar el motor ETL persistido para el batch.', [
+                'batch_id' => $batchId,
+                'exception_type' => $exception::class,
+            ]);
+
+            throw new EtlProcessStartFailed(
+                'No fue posible determinar de forma segura el motor ETL del batch.',
+                previous: $exception,
+            );
         }
 
         if ($batch === null) {
+            throw new EtlProcessStartFailed(
+                'No fue posible determinar el motor ETL: el batch no existe.',
+            );
+        }
+
+        if (! $hasEngineColumn) {
             return self::ENGINE_PYTHON;
         }
 
-        if (($batch->tipo ?? null) === 'SEARCH' && ($batch->dataset_code ?? null) === DatasetCode::Personas->value) {
-            return self::ENGINE_RUST;
+        $persisted = $batch->etl_engine ?? null;
+        if ($persisted === null || trim((string) $persisted) === '') {
+            return self::ENGINE_PYTHON;
         }
 
-        return self::ENGINE_PYTHON;
+        $normalized = strtolower(trim((string) $persisted));
+        if (! in_array($normalized, self::VALID_ENGINES, true)) {
+            Log::error('El batch contiene un valor de motor ETL no reconocido.', [
+                'batch_id' => $batchId,
+            ]);
+
+            throw new EtlProcessStartFailed(
+                'El motor ETL registrado en el batch no es válido.',
+            );
+        }
+
+        return $normalized;
     }
 
     public function isRustPersonasEnabled(): bool

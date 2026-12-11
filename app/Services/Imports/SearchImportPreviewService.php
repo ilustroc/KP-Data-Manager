@@ -440,6 +440,7 @@ final class SearchImportPreviewService
             suggestedMapping: [],
             expiresAt: $expiresAt->toIso8601String(),
             analysis: null,
+            etlEngine: EtlEngineResolver::ENGINE_RUST,
         );
     }
 
@@ -493,6 +494,7 @@ final class SearchImportPreviewService
             suggestedMapping: is_array($suggested) ? $suggested : [],
             expiresAt: (string) $record->expires_at,
             analysis: null,
+            etlEngine: EtlEngineResolver::ENGINE_RUST,
         );
     }
 

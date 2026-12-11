@@ -10,6 +10,7 @@ use App\RefreshMode;
 use App\SearchSourceCode;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Throwable;
 
@@ -64,7 +65,7 @@ final class SearchImportRegistrationService
         try {
             $registeredAt = now('UTC');
             $internalName = Str::uuid()->toString().'.'.$preview->metadata->extension;
-            $batchId = (int) $connection->table(config('imports.table'))->insertGetId([
+            $batchData = [
                 'tipo' => ImportType::Search->value,
                 'entidad' => null,
                 'perfil_version' => $definition->profileVersion(),
@@ -99,7 +100,12 @@ final class SearchImportRegistrationService
                 'idempotency_key' => $key,
                 'usuario' => 'user:'.$user->getAuthIdentifier(),
                 'mensaje_error' => null,
-            ], 'batch_id');
+            ];
+            $tableName = (string) config('imports.table');
+            if (Schema::connection($connection->getName())->hasColumn($tableName, 'etl_engine')) {
+                $batchData['etl_engine'] = $preview->etlEngine;
+            }
+            $batchId = (int) $connection->table($tableName)->insertGetId($batchData, 'batch_id');
             $destination = $this->files->pathForBatch($batchId, $internalName, $registeredAt);
             $this->files->move($preview->storedPath, $destination);
             $this->fileAccess->prepare($destination);

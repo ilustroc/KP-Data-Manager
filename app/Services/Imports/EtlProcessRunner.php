@@ -37,14 +37,14 @@ final class EtlProcessRunner
         private readonly ?EtlEngineResolver $engines = null,
     ) {}
 
-    public function run(int $batchId): EtlProcessResult
+    public function run(int $batchId, ?string $engine = null): EtlProcessResult
     {
-        return $this->runWorker($batchId, publishOnly: false);
+        return $this->runWorker($batchId, publishOnly: false, engine: $engine);
     }
 
-    public function runPublishOnly(int $batchId): EtlProcessResult
+    public function runPublishOnly(int $batchId, ?string $engine = null): EtlProcessResult
     {
-        return $this->runWorker($batchId, publishOnly: true);
+        return $this->runWorker($batchId, publishOnly: true, engine: $engine);
     }
 
     /**
@@ -124,11 +124,11 @@ final class EtlProcessRunner
         ];
     }
 
-    private function runWorker(int $batchId, bool $publishOnly): EtlProcessResult
+    private function runWorker(int $batchId, bool $publishOnly, ?string $engine = null): EtlProcessResult
     {
-        $engine = ($this->engines ?? new EtlEngineResolver)->forBatch($batchId);
+        $resolvedEngine = $engine ?? ($this->engines ?? new EtlEngineResolver)->forBatch($batchId);
 
-        if ($engine === EtlEngineResolver::ENGINE_RUST) {
+        if ($resolvedEngine === EtlEngineResolver::ENGINE_RUST) {
             $rustBinary = $this->validatedRustBinary();
             $workingDirectory = trim((string) config('etl.workdir'));
             $command = [
@@ -162,7 +162,7 @@ final class EtlProcessRunner
         } catch (ProcessTimedOutException $exception) {
             Log::error('El proceso ETL excedió el tiempo máximo configurado.', [
                 'batch_id' => $batchId,
-                'engine' => $engine,
+                'engine' => $resolvedEngine,
             ]);
 
             throw new EtlProcessFailed(
@@ -172,7 +172,7 @@ final class EtlProcessRunner
         } catch (Throwable $exception) {
             Log::error('El sistema operativo no pudo iniciar el proceso ETL.', [
                 'batch_id' => $batchId,
-                'engine' => $engine,
+                'engine' => $resolvedEngine,
                 'exception_type' => $exception::class,
             ]);
 
@@ -208,7 +208,7 @@ final class EtlProcessRunner
         if (! $etlResult->successful()) {
             Log::warning('El proceso ETL finalizó con diagnóstico controlado.', [
                 'batch_id' => $batchId,
-                'engine' => $engine,
+                'engine' => $resolvedEngine,
                 'exit_code' => $etlResult->exitCode,
                 'ultimo_evento' => $etlResult->lastEvent,
                 'stage' => $etlResult->stage,
