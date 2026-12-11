@@ -8,6 +8,7 @@ use App\Http\Requests\Imports\PreviewSearchImportRequest;
 use App\RefreshMode;
 use App\SearchSourceCode;
 use App\Services\Imports\DuplicateImportFile;
+use App\Services\Imports\EtlEngineResolver;
 use App\Services\Imports\ImportBatchDispatcher;
 use App\Services\Imports\ImportDispatchFailed;
 use App\Services\Imports\ImportRegistrationFailed;
@@ -95,6 +96,7 @@ final class SearchImportController extends Controller
             'truncated' => $state['truncated'],
             'duration_seconds' => $state['duration_seconds'],
             'error_message' => $state['error_message'],
+            'analysis_generation' => $state['analysis_generation'],
         ]);
     }
 
@@ -116,20 +118,45 @@ final class SearchImportController extends Controller
         SearchImportDefinitionRegistry $definitions,
     ): RedirectResponse {
         $validated = $request->validated();
+        $preview = null;
         try {
             $preview = $previews->get($validated['token'], $request->user());
             $mapping = $validated['mapping'];
             $definition = $definitions->resolve(DatasetCode::from($preview->datasetCode));
             $this->assertValidMapping($mapping, $preview->headers, $definition->requiredFields());
+
+            // Verify file integrity before confirming or re-analyzing
+            $previews->verifyFileIntegrity($preview);
+
+            // For Rust full-analysis datasets: NEVER execute Rust synchronously in HTTP.
+            // If mapping changed or analysis identity does not match, invalidate and enqueue async re-analysis.
+            if ($preview->etlEngine === EtlEngineResolver::ENGINE_RUST && $definition->requiresFullPreviewAnalysis()) {
+                if (! $previews->hasValidAnalysisForMapping($preview, $mapping)) {
+                    $previews->requestReanalysis($preview, $mapping, $request->user());
+
+                    return redirect()
+                        ->route('imports.search.preview.show', $preview->token)
+                        ->with('status', 'El mapping cambió. Se inició un nuevo análisis completo en segundo plano; podrás confirmar cuando finalice.');
+                }
+            }
+
             $analysis = $previews->analyze($preview, $mapping);
             if ($analysis !== null && ! $analysis->isReady()) {
                 throw new InvalidImportFile('El archivo no es apto para procesar. Corrige los errores del preview.');
             }
+
+            // Atomic double-confirm protection
+            if (! $previews->claimForConfirmation($preview, $request->user())) {
+                throw new InvalidImportFile('El preview ya fue confirmado, cancelado o actualizado por un nuevo análisis.');
+            }
+
             $batchId = $registration->register($preview, $mapping, $request->user());
             $previews->forget($preview, deleteFile: false);
             $dispatcher->dispatch($batchId);
         } catch (DuplicateImportFile $exception) {
-            $previews->forget($preview);
+            if ($preview !== null) {
+                $previews->forget($preview);
+            }
 
             return redirect()->route('imports.show', $exception->batchId)->with('warning', $exception->getMessage());
         } catch (InvalidImportFile|ImportRegistrationFailed|SearchImportConfigurationException $exception) {
@@ -160,9 +187,22 @@ final class SearchImportController extends Controller
         }
 
         $filename = 'errores_'.$preview->datasetCode.'_'.now('America/Lima')->format('Ymd_His').'.csv';
-        $precomputedCsv = $previews->errorsCsvPath($preview);
 
-        if ($precomputedCsv !== null) {
+        // Rust datasets NEVER fall back to PHP analyzers inside HTTP.
+        if ($preview->etlEngine === EtlEngineResolver::ENGINE_RUST) {
+            $precomputedCsv = $previews->errorsCsvPath($preview, request()->user());
+            if ($precomputedCsv === null) {
+                $previews->requestReanalysis(
+                    $preview,
+                    $preview->appliedMapping ?? $preview->suggestedMapping,
+                    request()->user(),
+                );
+
+                return redirect()
+                    ->route('imports.search.preview.show', $preview->token)
+                    ->with('warning', 'El reporte de errores no estaba disponible para el mapping vigente; se encoló una regeneración asíncrona.');
+            }
+
             return response()->streamDownload(
                 function () use ($precomputedCsv): void {
                     $in = fopen($precomputedCsv, 'rb');

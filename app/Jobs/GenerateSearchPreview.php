@@ -19,20 +19,22 @@ class GenerateSearchPreview implements ShouldBeUnique, ShouldQueue
 
     public bool $failOnTimeout = true;
 
-    public function __construct(public readonly string $token)
-    {
+    public function __construct(
+        public readonly string $token,
+        public readonly int $generation = 1,
+    ) {
         $this->timeout = max(30, (int) config('etl.preview_timeout_seconds', 120) + 30);
         $this->onQueue((string) config('etl.queue', 'etl'));
     }
 
     public function handle(SearchImportPreviewService $previews): void
     {
-        $previews->processAsyncPreview($this->token);
+        $previews->processAsyncPreview($this->token, $this->generation);
     }
 
     public function uniqueId(): string
     {
-        return 'search-preview:'.$this->token;
+        return 'search-preview:'.$this->token.':g'.$this->generation;
     }
 
     public function failed(?Throwable $exception): void
@@ -40,10 +42,12 @@ class GenerateSearchPreview implements ShouldBeUnique, ShouldQueue
         app(SearchImportPreviewService::class)->markAsyncPreviewFailed(
             $this->token,
             'El análisis del archivo finalizó con error inesperado.',
+            $this->generation,
         );
 
         Log::error('El job GenerateSearchPreview finalizó con error.', [
             'token' => $this->token,
+            'generation' => $this->generation,
             'exception_type' => $exception === null ? null : $exception::class,
         ]);
     }
