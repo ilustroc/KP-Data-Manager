@@ -183,7 +183,12 @@ where
         if !read_ok {
             break;
         }
-        line_num = record.position().map(|p| p.line()).unwrap_or(line_num + 1);
+        let pos_line = rdr.position().line();
+        line_num = if pos_line > line_num {
+            pos_line
+        } else {
+            line_num + 1
+        };
 
         let cells: Vec<CellValue> = (0..headers.len())
             .map(|i| CellValue::from_str_opt(record.get(i).map(|s| s.to_string())))

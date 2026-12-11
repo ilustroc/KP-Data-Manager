@@ -111,47 +111,30 @@ impl MySqlDatabase {
             return Ok(None);
         };
 
-        let archivo: String = row.try_get("archivo").unwrap_or_default();
-        let archivo_original: Option<String> = row.try_get("archivo_original").unwrap_or(None);
+        let archivo = get_string_col(&row, "archivo");
+        let archivo_original = get_opt_string_col(&row, "archivo_original");
         let original_name = archivo_original.unwrap_or(archivo);
-        let ext_opt: Option<String> = row.try_get("archivo_extension").unwrap_or(None);
+        let ext_opt = get_opt_string_col(&row, "archivo_extension");
         let extension = ext_opt
             .unwrap_or_else(|| original_name.rsplit('.').next().unwrap_or("").to_string())
             .to_ascii_lowercase();
 
-        let mapping_ver_opt: Option<i64> = row
-            .try_get::<Option<i64>, _>("mapping_version")
-            .or_else(|_| {
-                row.try_get::<Option<u64>, _>("mapping_version")
-                    .map(|v| v.map(|u| u as i64))
-            })
-            .or_else(|_| {
-                row.try_get::<Option<i32>, _>("mapping_version")
-                    .map(|v| v.map(i64::from))
-            })
-            .unwrap_or(None);
-
-        let batch_id_val: i64 = row
-            .try_get::<i64, _>("batch_id")
-            .or_else(|_| row.try_get::<u64, _>("batch_id").map(|u| u as i64))
-            .unwrap_or(batch_id);
+        let mapping_ver_opt = get_opt_i64_col(&row, "mapping_version");
+        let batch_id_val = get_opt_i64_col(&row, "batch_id").unwrap_or(batch_id);
 
         Ok(Some(BatchRecord {
             batch_id: batch_id_val,
-            tipo: row.try_get("tipo").unwrap_or_default(),
-            estado: row.try_get("estado").unwrap_or_default(),
+            tipo: get_string_col(&row, "tipo"),
+            estado: get_string_col(&row, "estado"),
             archivo_original: original_name,
-            archivo_ruta: row
-                .try_get::<Option<String>, _>("archivo_ruta")
-                .unwrap_or(None)
-                .unwrap_or_default(),
+            archivo_ruta: get_opt_string_col(&row, "archivo_ruta").unwrap_or_default(),
             archivo_extension: extension,
-            archivo_sha256: row.try_get("archivo_sha256").unwrap_or(None),
-            entidad: row.try_get("entidad").unwrap_or(None),
-            perfil_version: row.try_get("perfil_version").unwrap_or(None),
-            dataset_code: row.try_get("dataset_code").unwrap_or(None),
-            source_code: row.try_get("source_code").unwrap_or(None),
-            refresh_mode: row.try_get("refresh_mode").unwrap_or(None),
+            archivo_sha256: get_opt_string_col(&row, "archivo_sha256"),
+            entidad: get_opt_string_col(&row, "entidad"),
+            perfil_version: get_opt_string_col(&row, "perfil_version"),
+            dataset_code: get_opt_string_col(&row, "dataset_code"),
+            source_code: get_opt_string_col(&row, "source_code"),
+            refresh_mode: get_opt_string_col(&row, "refresh_mode"),
             mapping_version: mapping_ver_opt,
         }))
     }
@@ -248,16 +231,11 @@ impl MySqlDatabase {
 
         let mut result = Vec::with_capacity(rows.len());
         for r in rows {
-            let pos: i64 = r
-                .try_get::<i64, _>("source_position")
-                .or_else(|_| r.try_get::<u64, _>("source_position").map(|u| u as i64))
-                .or_else(|_| r.try_get::<u32, _>("source_position").map(i64::from))
-                .or_else(|_| r.try_get::<i32, _>("source_position").map(i64::from))
-                .unwrap_or(0);
+            let pos = get_u64_col(&r, "source_position");
             result.push(ColumnMappingRow {
                 source_position: usize::try_from(pos).unwrap_or(0),
-                source_column: r.try_get("source_column").unwrap_or_default(),
-                target_column: r.try_get("target_column").unwrap_or_default(),
+                source_column: get_string_col(&r, "source_column"),
+                target_column: get_string_col(&r, "target_column"),
             });
         }
         Ok(result)
@@ -1261,12 +1239,7 @@ impl MySqlDatabase {
             .map_err(|e| map_sqlx_err("gold_source_validation", e))?;
 
         let expected_src = batch.source_code.as_deref().unwrap_or("");
-        if rows.len() != 1
-            || rows[0]
-                .try_get::<String, _>("source_code")
-                .unwrap_or_default()
-                != expected_src
-        {
+        if rows.len() != 1 || get_string_col(&rows[0], "source_code") != expected_src {
             return Err(EtlError::Publication(
                 "SEARCH Gold exige exactamente una fuente activa y autorizada.".into(),
             ));
@@ -1382,6 +1355,42 @@ impl MySqlDatabase {
     }
 }
 
+fn get_string_col(row: &sqlx::mysql::MySqlRow, col: &str) -> String {
+    get_opt_string_col(row, col).unwrap_or_default()
+}
+
+fn get_opt_string_col(row: &sqlx::mysql::MySqlRow, col: &str) -> Option<String> {
+    if let Ok(v) = row.try_get::<Option<String>, _>(col) {
+        return v;
+    }
+    if let Ok(v) = row.try_get::<Option<Vec<u8>>, _>(col) {
+        return v.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+    }
+    None
+}
+
+fn get_opt_i64_col(row: &sqlx::mysql::MySqlRow, col: &str) -> Option<i64> {
+    if let Ok(v) = row.try_get::<Option<i64>, _>(col) {
+        return v;
+    }
+    if let Ok(v) = row.try_get::<Option<u64>, _>(col) {
+        return v.map(|u| u as i64);
+    }
+    if let Ok(v) = row.try_get::<Option<i32>, _>(col) {
+        return v.map(i64::from);
+    }
+    if let Ok(v) = row.try_get::<Option<u32>, _>(col) {
+        return v.map(i64::from);
+    }
+    if let Ok(v) = row.try_get::<Option<i16>, _>(col) {
+        return v.map(i64::from);
+    }
+    if let Ok(v) = row.try_get::<Option<u16>, _>(col) {
+        return v.map(i64::from);
+    }
+    None
+}
+
 fn get_u64_col(row: &sqlx::mysql::MySqlRow, col: &str) -> u64 {
     if let Ok(v) = row.try_get::<Option<i64>, _>(col) {
         return v.unwrap_or(0).max(0) as u64;
@@ -1395,8 +1404,17 @@ fn get_u64_col(row: &sqlx::mysql::MySqlRow, col: &str) -> u64 {
     if let Ok(v) = row.try_get::<Option<u32>, _>(col) {
         return u64::from(v.unwrap_or(0));
     }
+    if let Ok(v) = row.try_get::<Option<i16>, _>(col) {
+        return v.unwrap_or(0).max(0) as u64;
+    }
+    if let Ok(v) = row.try_get::<Option<u16>, _>(col) {
+        return u64::from(v.unwrap_or(0));
+    }
     if let Ok(v) = row.try_get::<Option<i8>, _>(col) {
         return v.unwrap_or(0).max(0) as u64;
+    }
+    if let Ok(v) = row.try_get::<Option<u8>, _>(col) {
+        return u64::from(v.unwrap_or(0));
     }
     0
 }
