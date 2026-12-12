@@ -219,14 +219,26 @@ def main() -> None:
         "mysql_version": "8.0.46",
         "binary_sha256": sha256_file(RUST_BIN),
         "limits": {
-            "mysql": "0.5 vCPU, 1 GiB RAM, 2 GiB RAM+swap",
-            "runner": "0.5 vCPU, 1 GiB RAM, 2 GiB RAM+swap",
-            "combined": "1 vCPU, 2 GiB RAM, 4 GiB RAM+swap",
+            "mysql": "CPU 0 shared, 1.5 GiB RAM, 3 GiB RAM+swap, 512 MiB InnoDB buffer pool",
+            "runner": "CPU 0 shared, 0.5 GiB RAM, 1 GiB RAM+swap",
+            "combined": "1 logical CPU, 2 GiB RAM, 4 GiB RAM+swap",
         },
-        "requested_scenarios": scenarios,
+        "requested_scenarios": [list(scenario) for scenario in scenarios],
         "results": [],
     }
+    previous_results = {}
+    if os.getenv("BENCH_E2E_RESUME") == "1" and OUTPUT.is_file():
+        previous = json.loads(OUTPUT.read_text(encoding="utf-8"))
+        if all(previous.get(key) == report[key] for key in ("kind", "mysql_version", "binary_sha256", "limits", "requested_scenarios")):
+            previous_results = {
+                (result["dataset"], result["format"], result["rows"]): result
+                for result in previous.get("results", []) if result.get("status") == "passed"
+            }
     for dataset, file_format, rows in scenarios:
+        previous_result = previous_results.get((dataset, file_format, rows))
+        if previous_result is not None:
+            report["results"].append(previous_result)
+            continue
         try:
             result = run_import(dataset, file_format, rows)
             result["status"] = "passed"

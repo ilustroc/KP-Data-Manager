@@ -41,6 +41,7 @@ mysql -u root -p -e "
 > - Si hay batches en `RECIBIDO`/`PENDIENTE`/`PROCESANDO` o `jobs_pendientes > 0`: esperar a que finalicen.
 > - Si existen previews en estado `LISTO` o `CONFIRMANDO`: esperar a que la confirmación concluya o a que el claim abandonado se reconcilie; no borrar su archivo durante el registro.
 > - La consulta de índices debe devolver seis filas y cada índice debe comenzar por `documento`. Si falta uno, detener el despliegue y revisar el esquema antes de habilitar el flag correspondiente.
+> - Para cargas de 1,000,000 filas, comprobar además espacio para archivo temporal y tablespaces: el benchmark aislado midió hasta 2,319.34 MiB de crecimiento InnoDB para un batch SBS_DETALLE, sin incluir respaldos ni el archivo de entrada.
 
 ## 2. Respaldos privados comprimidos y verificación SHA-256
 
