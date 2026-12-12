@@ -1456,9 +1456,31 @@ impl MySqlDatabase {
             let scope_without_silver = if dataset.allows_scope_without_silver() {
                 false
             } else {
+                // Keep the join on document and batch; MySQL may otherwise scan each batch per document.
+                let silver_index_hint = match dataset {
+                    SearchDataset::Familia => {
+                        " FORCE INDEX (idx_search_familiares_document_batch)"
+                    }
+                    SearchDataset::Vehiculos => {
+                        " FORCE INDEX (idx_search_vehiculos_document_batch)"
+                    }
+                    SearchDataset::Propiedades => {
+                        " FORCE INDEX (idx_search_propiedades_document_batch)"
+                    }
+                    SearchDataset::SbsResumen => {
+                        " FORCE INDEX (idx_sbs_summary_document)"
+                    }
+                    SearchDataset::SbsDetalle => {
+                        " FORCE INDEX (idx_sbs_detail_document_period)"
+                    }
+                    SearchDataset::LaboralEssalud => {
+                        " FORCE INDEX (idx_essalud_document_period)"
+                    }
+                    _ => "",
+                };
                 let scope_without_silver_sql = format!(
                     "SELECT 1 AS found FROM `{}`.`import_scope_document` AS scope \
-                     LEFT JOIN `{}`.`{silver_table}` AS silver \
+                     LEFT JOIN `{}`.`{silver_table}` AS silver{silver_index_hint} \
                        ON silver.batch_id = scope.batch_id AND {scope_to_silver_pred} \
                      WHERE scope.batch_id = ? AND silver.{silver_id} IS NULL LIMIT 1",
                     self.settings.control_database, self.settings.silver_database

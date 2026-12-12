@@ -20,11 +20,27 @@ mysql -u root -p -e "
   SELECT token, dataset_code, status, expires_at FROM kp_control.search_import_previews
   WHERE status IN ('PENDIENTE','PROCESANDO','LISTO','CONFIRMANDO') AND expires_at > UTC_TIMESTAMP();
 "
+
+# 1.3 Índices requeridos por la validación de cobertura SEARCH
+mysql -u root -p -e "
+  SELECT TABLE_NAME, INDEX_NAME, GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX) AS columnas
+  FROM information_schema.STATISTICS
+  WHERE TABLE_SCHEMA = 'kp_silver' AND (TABLE_NAME, INDEX_NAME) IN (
+    ('search_familiares', 'idx_search_familiares_document_batch'),
+    ('search_vehiculos', 'idx_search_vehiculos_document_batch'),
+    ('search_propiedades', 'idx_search_propiedades_document_batch'),
+    ('search_sbs_resumen', 'idx_sbs_summary_document'),
+    ('search_sbs_detalle', 'idx_sbs_detail_document_period'),
+    ('search_laboral_essalud', 'idx_essalud_document_period')
+  )
+  GROUP BY TABLE_NAME, INDEX_NAME ORDER BY TABLE_NAME;
+"
 ```
 
 > **Criterio de parada:**
 > - Si hay batches en `RECIBIDO`/`PENDIENTE`/`PROCESANDO` o `jobs_pendientes > 0`: esperar a que finalicen.
 > - Si existen previews en estado `LISTO` o `CONFIRMANDO`: esperar a que la confirmación concluya o a que el claim abandonado se reconcilie; no borrar su archivo durante el registro.
+> - La consulta de índices debe devolver seis filas y cada índice debe comenzar por `documento`. Si falta uno, detener el despliegue y revisar el esquema antes de habilitar el flag correspondiente.
 
 ## 2. Respaldos privados comprimidos y verificación SHA-256
 
