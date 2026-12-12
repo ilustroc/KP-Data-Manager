@@ -1386,7 +1386,7 @@ impl MySqlDatabase {
                 ));
             }
 
-            // 6-statement integrity validation (exact parity with Python)
+            // Integrity validation (exact parity with Python)
             let t_int = Instant::now();
             let silver_count = self
                 .count_by_batch(
@@ -1453,23 +1453,25 @@ impl MySqlDatabase {
                 .map_err(|e| map_sqlx_err("integrity_validation", e))?
                 .is_some();
 
-            let scope_without_silver_sql = format!(
-                "SELECT 1 AS found FROM `{}`.`import_scope_document` AS scope \
-                 LEFT JOIN `{}`.`{silver_table}` AS silver \
-                   ON silver.batch_id = scope.batch_id AND {scope_to_silver_pred} \
-                 WHERE scope.batch_id = ? AND silver.{silver_id} IS NULL LIMIT 1",
-                self.settings.control_database, self.settings.silver_database
-            );
-            let scope_without_silver = query(AssertSqlSafe(scope_without_silver_sql))
-                .bind(batch.batch_id)
-                .fetch_optional(&mut self.conn)
-                .await
-                .map_err(|e| map_sqlx_err("integrity_validation", e))?
-                .is_some();
+            let scope_without_silver = if dataset.allows_scope_without_silver() {
+                false
+            } else {
+                let scope_without_silver_sql = format!(
+                    "SELECT 1 AS found FROM `{}`.`import_scope_document` AS scope \
+                     LEFT JOIN `{}`.`{silver_table}` AS silver \
+                       ON silver.batch_id = scope.batch_id AND {scope_to_silver_pred} \
+                     WHERE scope.batch_id = ? AND silver.{silver_id} IS NULL LIMIT 1",
+                    self.settings.control_database, self.settings.silver_database
+                );
+                query(AssertSqlSafe(scope_without_silver_sql))
+                    .bind(batch.batch_id)
+                    .fetch_optional(&mut self.conn)
+                    .await
+                    .map_err(|e| map_sqlx_err("integrity_validation", e))?
+                    .is_some()
+            };
 
-            if silver_without_scope
-                || (scope_without_silver && !dataset.allows_scope_without_silver())
-            {
+            if silver_without_scope || scope_without_silver {
                 return Err(EtlError::Publication(
                     "El scope oficial no corresponde exactamente a Silver SEARCH.".into(),
                 ));
