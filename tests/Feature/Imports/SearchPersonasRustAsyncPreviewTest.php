@@ -9,6 +9,7 @@ use App\Models\User;
 use App\Services\Imports\EtlEngineResolver;
 use App\Services\Imports\EtlProcessRunner;
 use App\Services\Imports\EtlProcessStartFailed;
+use App\Services\Imports\ImportFileService;
 use App\Services\Imports\SearchImportPreviewService;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Process\PendingProcess;
@@ -16,6 +17,8 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Process;
 use Illuminate\Support\Facades\Queue;
 use Illuminate\Support\Facades\Storage;
+use Mockery;
+use RuntimeException;
 
 class SearchPersonasRustAsyncPreviewTest extends ImportFeatureTestCase
 {
@@ -295,6 +298,9 @@ class SearchPersonasRustAsyncPreviewTest extends ImportFeatureTestCase
             ->orderByDesc('batch_id')
             ->value('etl_engine');
         $this->assertSame(EtlEngineResolver::ENGINE_RUST, $registeredEngine);
+        $record = DB::table('search_import_previews')->where('token', $token)->first();
+        $this->assertSame(SearchImportPreviewService::STATUS_CONFIRMED, $record->status);
+        $this->assertNotNull($record->registered_batch_id);
     }
 
     public function test_async_personas_preview_can_be_cancelled(): void
@@ -329,5 +335,138 @@ class SearchPersonasRustAsyncPreviewTest extends ImportFeatureTestCase
         $this->actingAs($operator)
             ->getJson(route('imports.search.preview.status', $token))
             ->assertNotFound();
+    }
+
+    public function test_registration_failure_after_file_copy_preserves_ready_preview_without_batch(): void
+    {
+        [$operator, $token, $mapping, $storedPath] = $this->readyPersonasPreview();
+        $realFiles = new ImportFileService;
+        $copies = 0;
+        $files = Mockery::mock(ImportFileService::class)->makePartial();
+        $files->shouldReceive('storeFromPath')->andReturnUsing(function (string $from, string $to) use ($realFiles, &$copies): void {
+            $realFiles->storeFromPath($from, $to);
+            $copies++;
+            throw new RuntimeException('Fallo inducido después de copiar el archivo.');
+        });
+        $this->app->instance(ImportFileService::class, $files);
+
+        $this->actingAs($operator)->post(route('imports.search.confirm'), [
+            'token' => $token,
+            'confirmacion' => '1',
+            'mapping' => $mapping,
+        ])->assertSessionHasErrors('mapping');
+
+        $record = DB::table('search_import_previews')->where('token', $token)->first();
+        $this->assertSame(SearchImportPreviewService::STATUS_READY, $record->status);
+        $this->assertNull($record->registered_batch_id);
+        $this->assertSame(0, DB::table(config('imports.table'))->count());
+        Storage::disk('imports')->assertExists($storedPath);
+        $this->assertSame(1, $copies);
+    }
+
+    public function test_dispatch_failure_keeps_one_registered_batch_and_confirmed_preview(): void
+    {
+        [$operator, $token, $mapping] = $this->readyPersonasPreview();
+        config(['queue.default' => 'missing-queue-connection']);
+
+        $this->actingAs($operator)->post(route('imports.search.confirm'), [
+            'token' => $token,
+            'confirmacion' => '1',
+            'mapping' => $mapping,
+        ])->assertSessionHas('warning');
+
+        $record = DB::table('search_import_previews')->where('token', $token)->first();
+        $this->assertSame(SearchImportPreviewService::STATUS_CONFIRMED, $record->status);
+        $this->assertSame(1, DB::table(config('imports.table'))->count());
+        $this->assertSame((int) DB::table(config('imports.table'))->value('batch_id'), (int) $record->registered_batch_id);
+        $this->assertFalse(app(SearchImportPreviewService::class)->cancelAsync($token, $operator));
+
+        config(['queue.default' => 'null']);
+        $this->actingAs($operator)->post(route('imports.search.confirm'), [
+            'token' => $token,
+            'confirmacion' => '1',
+            'mapping' => $mapping,
+        ])->assertRedirect(route('imports.show', (int) $record->registered_batch_id));
+        $this->assertSame(1, DB::table(config('imports.table'))->count());
+    }
+
+    public function test_stale_confirmation_without_registered_batch_recovers_when_source_exists(): void
+    {
+        [$operator, $token, , $storedPath] = $this->readyPersonasPreview();
+        $service = app(SearchImportPreviewService::class);
+        $preview = $service->get($token, $operator);
+        $this->assertTrue($service->claimForConfirmation($preview, $operator));
+        $this->actingAs($operator)->get(route('imports.search.preview.show', $token))
+            ->assertOk()
+            ->assertSee('Confirmación en curso');
+        $this->assertFalse($service->cancelAsync($token, $operator));
+        Storage::disk('imports')->assertExists($storedPath);
+        DB::table('search_import_previews')->where('token', $token)->update([
+            'updated_at' => now('UTC')->subMinutes(6)->format('Y-m-d H:i:s'),
+        ]);
+
+        $recovered = $service->get($token, $operator);
+        $this->assertSame($token, $recovered->token);
+        $this->assertSame(SearchImportPreviewService::STATUS_READY, DB::table('search_import_previews')->where('token', $token)->value('status'));
+        $this->assertSame(0, DB::table(config('imports.table'))->count());
+    }
+
+    /** @return array{User, string, array<string, string>, string} */
+    private function readyPersonasPreview(): array
+    {
+        Storage::fake('imports');
+        config([
+            'etl.enabled' => true,
+            'etl.rust_personas_enabled' => true,
+            'etl.rust_binary' => PHP_BINARY,
+            'queue.default' => 'null',
+        ]);
+
+        $operator = User::factory()->operator()->create();
+        $csvContent = "DOCUMENTO,PATERNO,MATERNO,NOMBRES,NACIMIENTO,DIRECCION,SEXO,ESTADO CIVIL,PADRE,MADRE\n"
+            ."00001234,PEÑA,LOPEZ,ANA,1990-01-01,AV PERU 123,2,SOLTERO,JOSE,MARIA\n";
+        $response = $this->actingAs($operator)->post(route('imports.search.preview'), [
+            'dataset_code' => 'PERSONAS',
+            'source_code' => 'BASE_PERSONAS',
+            'refresh_mode' => 'FULL_REPLACE',
+            'archivo' => UploadedFile::fake()->createWithContent('personas.csv', $csvContent),
+        ]);
+        preg_match('/search\/preview\/([0-9a-f-]{36})$/', (string) $response->headers->get('Location'), $matches);
+        $token = $matches[1];
+
+        Process::fake([
+            '*' => Process::result(json_encode([
+                'schema_version' => 1,
+                'headers' => ['DOCUMENTO', 'PATERNO', 'MATERNO', 'NOMBRES', 'NACIMIENTO', 'DIRECCION', 'SEXO', 'ESTADO CIVIL', 'PADRE', 'MADRE'],
+                'rows' => [['00001234', 'PEÑA', 'LOPEZ', 'ANA', '1990-01-01', 'AV PERU 123', '2', 'SOLTERO', 'JOSE', 'MARIA']],
+                'sample_row_count' => 1,
+                'empty_rows_skipped' => 0,
+                'truncated' => false,
+                'duration_seconds' => 0.012,
+                'peak_memory_mb' => 8.5,
+            ], JSON_THROW_ON_ERROR), exitCode: 0),
+        ]);
+        app(SearchImportPreviewService::class)->processAsyncPreview($token);
+
+        $record = DB::table('search_import_previews')->where('token', $token)->first();
+        $this->assertSame(SearchImportPreviewService::STATUS_READY, $record->status);
+
+        return [
+            $operator,
+            $token,
+            [
+                'documento' => 'DOCUMENTO',
+                'paterno' => 'PATERNO',
+                'materno' => 'MATERNO',
+                'nombres' => 'NOMBRES',
+                'fecha_nacimiento' => 'NACIMIENTO',
+                'direccion_origen' => 'DIRECCION',
+                'sexo' => 'SEXO',
+                'estado_civil' => 'ESTADO CIVIL',
+                'padre' => 'PADRE',
+                'madre' => 'MADRE',
+            ],
+            (string) $record->stored_path,
+        ];
     }
 }

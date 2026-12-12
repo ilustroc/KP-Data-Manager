@@ -124,6 +124,109 @@ final class EtlProcessRunner
         ];
     }
 
+    /**
+     * Execute Rust kpdm-etl analyze-preview (full streaming analysis + optional private error CSV).
+     *
+     * @param  array<string, string>  $mapping
+     * @return array{headers: list<string>, rows: list<list<string|null>>, sample_row_count: int, empty_rows_skipped: int, truncated: bool, duration_seconds: float, errors_csv_written: bool, analysis: SearchImportPreviewAnalysis}
+     */
+    public function runAnalyzePreview(
+        string $path,
+        string $extension,
+        string $datasetCode,
+        array $mapping = [],
+        int $limit = 20,
+        int $errorLimit = 100,
+        ?string $errorsOutPath = null,
+    ): array {
+        $rustBinary = $this->validatedRustBinary();
+        $command = [
+            $rustBinary,
+            'analyze-preview',
+            '--path',
+            $path,
+            '--extension',
+            $extension,
+            '--dataset',
+            $datasetCode,
+            '--limit',
+            (string) max(1, $limit),
+            '--error-limit',
+            (string) max(1, $errorLimit),
+        ];
+        if ($mapping !== []) {
+            $command[] = '--mapping-json';
+            $command[] = json_encode($mapping, JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE);
+        }
+        if ($errorsOutPath !== null && trim($errorsOutPath) !== '') {
+            $command[] = '--errors-out';
+            $command[] = $errorsOutPath;
+        }
+
+        $timeout = max(30, (int) config('etl.preview_timeout_seconds', 120));
+
+        try {
+            $result = Process::timeout($timeout)->run($command);
+        } catch (ProcessTimedOutException $exception) {
+            Log::error('El proceso Rust de análisis completo de preview excedió el tiempo máximo.', [
+                'dataset_code' => $datasetCode,
+            ]);
+
+            throw new InvalidImportFile('El análisis completo del archivo excedió el tiempo permitido.', previous: $exception);
+        } catch (Throwable $exception) {
+            Log::error('No fue posible iniciar el binario Rust de análisis de preview.', [
+                'dataset_code' => $datasetCode,
+                'exception_type' => $exception::class,
+            ]);
+
+            throw new EtlProcessStartFailed('No fue posible iniciar el procesador ETL Rust.');
+        }
+
+        if (! $result->successful()) {
+            $diagnostic = $this->lastJsonDiagnostic($result->output())
+                ?? $this->lastJsonDiagnostic($result->errorOutput());
+
+            Log::warning('El análisis de preview Rust finalizó con error controlado.', [
+                'dataset_code' => $datasetCode,
+                'exit_code' => $result->exitCode(),
+                'error_type' => $diagnostic['error_type'] ?? null,
+                'stage' => $diagnostic['stage'] ?? 'analyze_preview',
+            ]);
+
+            throw new InvalidImportFile('No fue posible analizar el archivo para generar el preview.');
+        }
+
+        $payload = null;
+        foreach (preg_split('/\R/', trim($result->output())) ?: [] as $line) {
+            if (trim($line) === '') {
+                continue;
+            }
+            try {
+                $decoded = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+                if (is_array($decoded) && isset($decoded['headers'], $decoded['rows'], $decoded['analysis'])) {
+                    $payload = $decoded;
+                }
+            } catch (JsonException) {
+                continue;
+            }
+        }
+
+        if (! is_array($payload) || ! is_array($payload['headers']) || ! is_array($payload['rows']) || ! is_array($payload['analysis'])) {
+            throw new InvalidImportFile('La respuesta del procesador de análisis de preview no tiene un formato válido.');
+        }
+
+        return [
+            'headers' => array_values(array_map(static fn (mixed $h): string => (string) $h, $payload['headers'])),
+            'rows' => array_values($payload['rows']),
+            'sample_row_count' => (int) ($payload['sample_row_count'] ?? count($payload['rows'])),
+            'empty_rows_skipped' => (int) ($payload['empty_rows_skipped'] ?? 0),
+            'truncated' => (bool) ($payload['truncated'] ?? false),
+            'duration_seconds' => (float) ($payload['duration_seconds'] ?? 0.0),
+            'errors_csv_written' => (bool) ($payload['errors_csv_written'] ?? false),
+            'analysis' => SearchImportPreviewAnalysis::fromArray($payload['analysis']),
+        ];
+    }
+
     private function runWorker(int $batchId, bool $publishOnly, ?string $engine = null): EtlProcessResult
     {
         $resolvedEngine = $engine ?? ($this->engines ?? new EtlEngineResolver)->forBatch($batchId);

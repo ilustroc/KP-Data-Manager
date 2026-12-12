@@ -5,6 +5,8 @@ pub mod domain;
 pub mod errors;
 pub mod metrics;
 pub mod pipelines;
+pub mod preview;
+pub mod profiles;
 pub mod publication;
 pub mod readers;
 pub mod recovery;

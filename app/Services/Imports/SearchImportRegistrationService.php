@@ -29,6 +29,93 @@ final class SearchImportRegistrationService
     /** @param array<string, string> $mapping */
     public function register(SearchImportPreview $preview, array $mapping, User $user): int
     {
+        if ($preview->etlEngine === EtlEngineResolver::ENGINE_RUST) {
+            return $this->registerClaimedRustPreview($preview, $mapping, $user);
+        }
+
+        return $this->registerBatch($preview, $mapping, $user);
+    }
+
+    public function isBatchPending(int $batchId): bool
+    {
+        return $this->connection()->table(config('imports.table'))
+            ->where('batch_id', $batchId)
+            ->where('estado', ImportStatus::Pending->value)
+            ->exists();
+    }
+
+    /** @param array<string, string> $mapping */
+    private function registerClaimedRustPreview(SearchImportPreview $preview, array $mapping, User $user): int
+    {
+        $connection = $this->connection();
+
+        try {
+            return $connection->transaction(function () use ($connection, $preview, $mapping, $user): int {
+                $claimed = $connection->table('search_import_previews')
+                    ->where('token', $preview->token)
+                    ->where('user_id', (int) $user->getAuthIdentifier())
+                    ->where('analysis_generation', $preview->analysisGeneration)
+                    ->where('status', SearchImportPreviewService::STATUS_CONFIRMING)
+                    ->whereNull('registered_batch_id')
+                    ->where('expires_at', '>', now('UTC')->format('Y-m-d H:i:s'))
+                    ->lockForUpdate()
+                    ->first();
+                if ($claimed === null) {
+                    throw new ImportRegistrationFailed('El preview ya no está disponible para confirmar.');
+                }
+
+                $batchId = $this->registerBatch($preview, $mapping, $user);
+                $updated = $connection->table('search_import_previews')
+                    ->where('token', $preview->token)
+                    ->where('user_id', (int) $user->getAuthIdentifier())
+                    ->where('analysis_generation', $preview->analysisGeneration)
+                    ->where('status', SearchImportPreviewService::STATUS_CONFIRMING)
+                    ->whereNull('registered_batch_id')
+                    ->update([
+                        'status' => SearchImportPreviewService::STATUS_CONFIRMED,
+                        'registered_batch_id' => $batchId,
+                        'updated_at' => now('UTC')->format('Y-m-d H:i:s'),
+                    ]);
+
+                if ($updated !== 1) {
+                    $destination = $connection->table(config('imports.table'))
+                        ->where('batch_id', $batchId)
+                        ->value('archivo_ruta');
+                    if (is_string($destination) && $this->files->exists($destination)) {
+                        $this->files->delete($destination);
+                    }
+                    throw new ImportRegistrationFailed('El preview cambió durante el registro SEARCH.');
+                }
+
+                return $batchId;
+            });
+        } catch (Throwable $exception) {
+            try {
+                $registeredBatchId = $connection->table('search_import_previews')
+                    ->where('token', $preview->token)
+                    ->where('user_id', (int) $user->getAuthIdentifier())
+                    ->where('status', SearchImportPreviewService::STATUS_CONFIRMED)
+                    ->value('registered_batch_id');
+            } catch (Throwable) {
+                $registeredBatchId = null;
+            }
+            if ($registeredBatchId !== null) {
+                return (int) $registeredBatchId;
+            }
+
+            if ($exception instanceof DuplicateImportFile
+                || $exception instanceof ImportRegistrationFailed
+                || $exception instanceof SearchImportConfigurationException) {
+                throw $exception;
+            }
+
+            throw new ImportRegistrationFailed('No se pudo registrar la carga SEARCH.', previous: $exception);
+        }
+    }
+
+    /** @param array<string, string> $mapping */
+    private function registerBatch(SearchImportPreview $preview, array $mapping, User $user): int
+    {
         $dataset = DatasetCode::from($preview->datasetCode);
         $source = SearchSourceCode::from($preview->sourceCode);
         $refreshMode = RefreshMode::from($preview->refreshMode);
@@ -107,7 +194,11 @@ final class SearchImportRegistrationService
             }
             $batchId = (int) $connection->table($tableName)->insertGetId($batchData, 'batch_id');
             $destination = $this->files->pathForBatch($batchId, $internalName, $registeredAt);
-            $this->files->move($preview->storedPath, $destination);
+            if ($preview->etlEngine === EtlEngineResolver::ENGINE_RUST) {
+                $this->files->storeFromPath($this->files->disk()->path($preview->storedPath), $destination);
+            } else {
+                $this->files->move($preview->storedPath, $destination);
+            }
             $this->fileAccess->prepare($destination);
             $updated = $connection->table(config('imports.table'))
                 ->where('batch_id', $batchId)

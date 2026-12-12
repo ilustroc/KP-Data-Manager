@@ -8,6 +8,7 @@ final readonly class SearchImportPreview
      * @param  list<string>  $headers
      * @param  list<list<string|null>>  $rows
      * @param  array<string, string>  $suggestedMapping
+     * @param  array<string, string>|null  $appliedMapping
      */
     public function __construct(
         public string $token,
@@ -24,6 +25,9 @@ final readonly class SearchImportPreview
         public string $expiresAt,
         public ?SearchImportPreviewAnalysis $analysis = null,
         public string $etlEngine = EtlEngineResolver::ENGINE_PYTHON,
+        public int $analysisGeneration = 1,
+        public ?string $analysisIdentity = null,
+        public ?array $appliedMapping = null,
     ) {}
 
     /** @return array<string, mixed> */
@@ -50,6 +54,9 @@ final readonly class SearchImportPreview
             'expires_at' => $this->expiresAt,
             'analysis' => $this->analysis?->toArray(),
             'etl_engine' => $this->etlEngine,
+            'analysis_generation' => $this->analysisGeneration,
+            'analysis_identity' => $this->analysisIdentity,
+            'applied_mapping' => $this->appliedMapping,
         ];
     }
 
@@ -83,6 +90,13 @@ final readonly class SearchImportPreview
             etlEngine: isset($values['etl_engine']) && is_string($values['etl_engine'])
                 ? $values['etl_engine']
                 : EtlEngineResolver::ENGINE_PYTHON,
+            analysisGeneration: (int) ($values['analysis_generation'] ?? 1),
+            analysisIdentity: isset($values['analysis_identity']) && is_string($values['analysis_identity'])
+                ? $values['analysis_identity']
+                : null,
+            appliedMapping: isset($values['applied_mapping']) && is_array($values['applied_mapping'])
+                ? $values['applied_mapping']
+                : null,
         );
     }
 }

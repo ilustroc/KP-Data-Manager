@@ -14,10 +14,12 @@ use crate::config::Settings;
 use crate::domain::hashing::search_publication_lock_name;
 use crate::domain::models::{
     BatchRecord, ColumnMappingRow, ProcessingStats, RowError, SearchPersonRecord, SearchRawRecord,
+    SearchSilverRecord,
 };
 use crate::errors::EtlError;
 use crate::metrics::SearchMetrics;
-use crate::publication::permission_column_for_personas;
+use crate::profiles::search::{DedupPolicy, SearchDataset};
+use crate::publication::permission_column_for_search;
 
 // Keep each multi-row INSERT well below MySQL's 65,535 prepared-statement parameter limit
 // (1000 rows * 16 columns = 16,000 parameters).
@@ -95,8 +97,7 @@ impl MySqlDatabase {
             .fetch_one(&mut self.conn)
             .await
             .map_err(|e| map_sqlx_err("health", e))?;
-        let version: String = row.try_get("version").unwrap_or_default();
-        Ok(version)
+        Ok(get_string_col(&row, "version"))
     }
 
     pub async fn get_batch(&mut self, batch_id: i64) -> Result<Option<BatchRecord>, EtlError> {
@@ -277,7 +278,8 @@ impl MySqlDatabase {
                 .await
                 .map_err(|e| map_sqlx_err("dedup_lookup", e))?;
             for r in rows {
-                if let Ok(doc) = r.try_get::<String, _>("documento") {
+                let doc = get_string_col(&r, "documento");
+                if !doc.is_empty() {
                     found.insert(doc);
                 }
             }
@@ -285,10 +287,124 @@ impl MySqlDatabase {
         Ok(found)
     }
 
+    pub async fn existing_search_record_keys(
+        &mut self,
+        dataset: SearchDataset,
+        batch_id: i64,
+        records: &[SearchSilverRecord],
+    ) -> Result<HashSet<Vec<String>>, EtlError> {
+        let mut found: HashSet<Vec<String>> = HashSet::new();
+        if records.is_empty() {
+            return Ok(found);
+        }
+
+        match dataset.dedup_policy() {
+            DedupPolicy::None => Ok(found),
+            DedupPolicy::ErrorOnDocument => {
+                let docs: Vec<String> = records.iter().map(|r| r.documento().to_string()).collect();
+                let existing = self.existing_personas_documents(batch_id, &docs).await?;
+                for d in existing {
+                    found.insert(vec![d]);
+                }
+                Ok(found)
+            }
+            DedupPolicy::ErrorOnDocumentPhone => {
+                for chunk in records.chunks(SQL_SUB_BATCH_SIZE / 2) {
+                    let mut qb = QueryBuilder::new(format!(
+                        "SELECT documento, telefono FROM `{}`.`search_telefonos` WHERE batch_id = ",
+                        self.settings.silver_database
+                    ));
+                    qb.push_bind(batch_id);
+                    qb.push(" AND (");
+                    for (idx, rec) in chunk.iter().enumerate() {
+                        if let SearchSilverRecord::Telefono(p) = rec {
+                            if idx > 0 {
+                                qb.push(" OR ");
+                            }
+                            qb.push("(documento = ");
+                            qb.push_bind(&p.documento);
+                            qb.push(" AND telefono = ");
+                            qb.push_bind(&p.telefono);
+                            qb.push(")");
+                        }
+                    }
+                    qb.push(")");
+
+                    let rows = qb
+                        .build()
+                        .fetch_all(&mut self.conn)
+                        .await
+                        .map_err(|e| map_sqlx_err("dedup_lookup", e))?;
+                    for r in rows {
+                        found.insert(vec![
+                            get_string_col(&r, "documento"),
+                            get_string_col(&r, "telefono"),
+                        ]);
+                    }
+                }
+                Ok(found)
+            }
+            DedupPolicy::SilentSkipRecordHash => {
+                let table = dataset.silver_table();
+                for chunk in records.chunks(SQL_SUB_BATCH_SIZE) {
+                    let mut qb = QueryBuilder::new(format!(
+                        "SELECT record_hash FROM `{}`.`{table}` WHERE batch_id = ",
+                        self.settings.silver_database
+                    ));
+                    qb.push_bind(batch_id);
+                    qb.push(" AND record_hash IN (");
+                    let mut separated = qb.separated(", ");
+                    for rec in chunk {
+                        separated.push_bind(rec.record_hash());
+                    }
+                    separated.push_unseparated(")");
+
+                    let rows = qb
+                        .build()
+                        .fetch_all(&mut self.conn)
+                        .await
+                        .map_err(|e| map_sqlx_err("dedup_lookup", e))?;
+                    for r in rows {
+                        let h = get_string_col(&r, "record_hash");
+                        if !h.is_empty() {
+                            found.insert(vec![h]);
+                        }
+                    }
+                }
+                Ok(found)
+            }
+        }
+    }
+
     pub async fn insert_personas_chunk(
         &mut self,
         raw_records: &[SearchRawRecord],
         persons: &[SearchPersonRecord],
+        errors: &[RowError],
+        scope_documents: &[String],
+        metrics: &mut SearchMetrics,
+    ) -> Result<u64, EtlError> {
+        let wrapped: Vec<SearchSilverRecord> = persons
+            .iter()
+            .cloned()
+            .map(SearchSilverRecord::Persona)
+            .collect();
+        self.insert_search_chunk(
+            SearchDataset::Personas,
+            raw_records,
+            &wrapped,
+            errors,
+            scope_documents,
+            metrics,
+        )
+        .await
+    }
+
+    pub async fn insert_search_chunk(
+        &mut self,
+        dataset: SearchDataset,
+        raw_records: &[SearchRawRecord],
+        records: &[SearchSilverRecord],
         errors: &[RowError],
         scope_documents: &[String],
         metrics: &mut SearchMetrics,
@@ -341,12 +457,12 @@ impl MySqlDatabase {
 
             let mut inserted_scope: u64 = 0;
 
-            if !persons.is_empty() {
+            if !records.is_empty() {
                 // 2. Bronze ID lookup
                 let t_lookup = Instant::now();
-                let mut raw_ids: HashMap<u64, u64> = HashMap::with_capacity(persons.len());
+                let mut raw_ids: HashMap<u64, u64> = HashMap::with_capacity(records.len());
                 let mut phys_lookup = 0u64;
-                for sub in persons.chunks(SQL_SUB_BATCH_SIZE) {
+                for sub in records.chunks(SQL_SUB_BATCH_SIZE) {
                     let mut qb = QueryBuilder::new(format!(
                         "SELECT source_row, raw_id FROM `{}`.`search_raw_row` WHERE batch_id = ",
                         self.settings.bronze_database
@@ -358,8 +474,8 @@ impl MySqlDatabase {
                     qb.push_bind(source_code);
                     qb.push(" AND source_row IN (");
                     let mut sep = qb.separated(", ");
-                    for p in sub {
-                        sep.push_bind(p.source_row);
+                    for rec in sub {
+                        sep.push_bind(rec.source_row());
                     }
                     sep.push_unseparated(")");
 
@@ -370,15 +486,15 @@ impl MySqlDatabase {
                         .map_err(|e| map_sqlx_err("bronze_id_lookup", e))?;
                     phys_lookup += 1;
                     for r in rows {
-                        let srow: u64 = r.try_get("source_row").unwrap_or(0);
-                        let rid: u64 = r.try_get("raw_id").unwrap_or(0);
+                        let srow = get_u64_col(&r, "source_row");
+                        let rid = get_u64_col(&r, "raw_id");
                         raw_ids.insert(srow, rid);
                     }
                 }
                 metrics.record(
                     "bronze_id_lookup",
                     t_lookup.elapsed().as_secs_f64(),
-                    persons.len() as u64,
+                    records.len() as u64,
                     1,
                     0,
                     phys_lookup,
@@ -387,44 +503,13 @@ impl MySqlDatabase {
 
                 // 3. Silver insert
                 let t_silver = Instant::now();
-                let mut phys_silver = 0u64;
-                for sub in persons.chunks(SQL_SUB_BATCH_SIZE) {
-                    let mut qb = QueryBuilder::new(format!(
-                        "INSERT INTO `{}`.`search_personas` \
-                         (`documento`, `paterno`, `materno`, `nombres`, `nombre_completo`, \
-                          `fecha_nacimiento`, `direccion_origen`, `sexo`, `estado_civil`, `padre`, \
-                          `madre`, `source_code`, `batch_id`, `source_raw_id`, `record_hash`, `created_at`) ",
-                        self.settings.silver_database
-                    ));
-                    qb.push_values(sub, |mut b, p| {
-                        let raw_id = raw_ids.get(&p.source_row).copied().unwrap_or(0);
-                        b.push_bind(&p.documento)
-                            .push_bind(&p.paterno)
-                            .push_bind(&p.materno)
-                            .push_bind(&p.nombres)
-                            .push_bind(&p.nombre_completo)
-                            .push_bind(p.fecha_nacimiento)
-                            .push_bind(&p.direccion_origen)
-                            .push_bind(&p.sexo)
-                            .push_bind(&p.estado_civil)
-                            .push_bind(&p.padre)
-                            .push_bind(&p.madre)
-                            .push_bind(&p.source_code)
-                            .push_bind(p.batch_id)
-                            .push_bind(raw_id)
-                            .push_bind(&p.record_hash)
-                            .push_bind(p.created_at);
-                    });
-                    qb.build()
-                        .execute(&mut self.conn)
-                        .await
-                        .map_err(|e| map_sqlx_err("silver_insert", e))?;
-                    phys_silver += 1;
-                }
+                let phys_silver = self
+                    .insert_silver_records(dataset, records, &raw_ids)
+                    .await?;
                 metrics.record(
                     "silver_insert",
                     t_silver.elapsed().as_secs_f64(),
-                    persons.len() as u64,
+                    records.len() as u64,
                     1,
                     1,
                     phys_silver,
@@ -432,15 +517,15 @@ impl MySqlDatabase {
                 );
             }
 
-            // 4. Scope lookup + insert
+            // 4. Scope lookup + insert (runs even when records is empty if scope_documents is non-empty, e.g. DIRECCIONES empty address)
             let docs: Vec<String> = if !scope_documents.is_empty() {
                 scope_documents.to_vec()
             } else {
                 let mut seen = HashSet::new();
-                persons
+                records
                     .iter()
-                    .filter(|p| seen.insert(p.documento.clone()))
-                    .map(|p| p.documento.clone())
+                    .filter(|r| seen.insert(r.documento().to_string()))
+                    .map(|r| r.documento().to_string())
                     .collect()
             };
 
@@ -467,7 +552,8 @@ impl MySqlDatabase {
                         .map_err(|e| map_sqlx_err("scope_lookup", e))?;
                     phys_sl += 1;
                     for r in rows {
-                        if let Ok(d) = r.try_get::<String, _>("documento") {
+                        let d = get_string_col(&r, "documento");
+                        if !d.is_empty() {
                             existing_docs.insert(d);
                         }
                     }
@@ -560,6 +646,311 @@ impl MySqlDatabase {
             self.rollback_transaction_safely().await;
         }
         outcome
+    }
+
+    async fn insert_silver_records(
+        &mut self,
+        dataset: SearchDataset,
+        records: &[SearchSilverRecord],
+        raw_ids: &HashMap<u64, u64>,
+    ) -> Result<u64, EtlError> {
+        let mut phys = 0u64;
+        let silver_db = self.settings.silver_database.clone();
+
+        for sub in records.chunks(SQL_SUB_BATCH_SIZE) {
+            match dataset {
+                SearchDataset::Personas => {
+                    let mut qb = QueryBuilder::new(format!(
+                        "INSERT INTO `{silver_db}`.`search_personas` \
+                         (`documento`, `paterno`, `materno`, `nombres`, `nombre_completo`, \
+                          `fecha_nacimiento`, `direccion_origen`, `sexo`, `estado_civil`, `padre`, \
+                          `madre`, `source_code`, `batch_id`, `source_raw_id`, `record_hash`, `created_at`) "
+                    ));
+                    qb.push_values(sub, |mut b, rec| {
+                        if let SearchSilverRecord::Persona(p) = rec {
+                            let raw_id = raw_ids.get(&p.source_row).copied().unwrap_or(0);
+                            b.push_bind(&p.documento)
+                                .push_bind(&p.paterno)
+                                .push_bind(&p.materno)
+                                .push_bind(&p.nombres)
+                                .push_bind(&p.nombre_completo)
+                                .push_bind(p.fecha_nacimiento)
+                                .push_bind(&p.direccion_origen)
+                                .push_bind(&p.sexo)
+                                .push_bind(&p.estado_civil)
+                                .push_bind(&p.padre)
+                                .push_bind(&p.madre)
+                                .push_bind(&p.source_code)
+                                .push_bind(p.batch_id)
+                                .push_bind(raw_id)
+                                .push_bind(&p.record_hash)
+                                .push_bind(p.created_at);
+                        }
+                    });
+                    qb.build()
+                        .execute(&mut self.conn)
+                        .await
+                        .map_err(|e| map_sqlx_err("silver_insert", e))?;
+                }
+                SearchDataset::Telefonos => {
+                    let mut qb = QueryBuilder::new(format!(
+                        "INSERT INTO `{silver_db}`.`search_telefonos` \
+                         (`documento`, `telefono`, `operador`, `operador_raw`, `fecha_data`, \
+                          `source_code`, `batch_id`, `source_raw_id`, `record_hash`, `created_at`) "
+                    ));
+                    qb.push_values(sub, |mut b, rec| {
+                        if let SearchSilverRecord::Telefono(p) = rec {
+                            let raw_id = raw_ids.get(&p.source_row).copied().unwrap_or(0);
+                            b.push_bind(&p.documento)
+                                .push_bind(&p.telefono)
+                                .push_bind(&p.operador)
+                                .push_bind(&p.operador_raw)
+                                .push_bind(p.fecha_data)
+                                .push_bind(&p.source_code)
+                                .push_bind(p.batch_id)
+                                .push_bind(raw_id)
+                                .push_bind(&p.record_hash)
+                                .push_bind(p.created_at);
+                        }
+                    });
+                    qb.build()
+                        .execute(&mut self.conn)
+                        .await
+                        .map_err(|e| map_sqlx_err("silver_insert", e))?;
+                }
+                SearchDataset::Correos => {
+                    let mut qb = QueryBuilder::new(format!(
+                        "INSERT INTO `{silver_db}`.`search_correos` \
+                         (`documento`, `correo`, `correo_original`, `source_code`, `batch_id`, \
+                          `source_raw_id`, `record_hash`, `created_at`) "
+                    ));
+                    qb.push_values(sub, |mut b, rec| {
+                        if let SearchSilverRecord::Correo(p) = rec {
+                            let raw_id = raw_ids.get(&p.source_row).copied().unwrap_or(0);
+                            b.push_bind(&p.documento)
+                                .push_bind(&p.correo)
+                                .push_bind(&p.correo_original)
+                                .push_bind(&p.source_code)
+                                .push_bind(p.batch_id)
+                                .push_bind(raw_id)
+                                .push_bind(&p.record_hash)
+                                .push_bind(p.created_at);
+                        }
+                    });
+                    qb.build()
+                        .execute(&mut self.conn)
+                        .await
+                        .map_err(|e| map_sqlx_err("silver_insert", e))?;
+                }
+                SearchDataset::Direcciones => {
+                    let mut qb = QueryBuilder::new(format!(
+                        "INSERT INTO `{silver_db}`.`search_direcciones` \
+                         (`documento`, `direccion`, `departamento`, `provincia`, `distrito`, \
+                          `data_procedencia`, `procedencia_anio`, `source_code`, `batch_id`, \
+                          `source_raw_id`, `record_hash`, `created_at`) "
+                    ));
+                    qb.push_values(sub, |mut b, rec| {
+                        if let SearchSilverRecord::Direccion(p) = rec {
+                            let raw_id = raw_ids.get(&p.source_row).copied().unwrap_or(0);
+                            b.push_bind(&p.documento)
+                                .push_bind(&p.direccion)
+                                .push_bind(&p.departamento)
+                                .push_bind(&p.provincia)
+                                .push_bind(&p.distrito)
+                                .push_bind(&p.data_procedencia)
+                                .push_bind(p.procedencia_anio)
+                                .push_bind(&p.source_code)
+                                .push_bind(p.batch_id)
+                                .push_bind(raw_id)
+                                .push_bind(&p.record_hash)
+                                .push_bind(p.created_at);
+                        }
+                    });
+                    qb.build()
+                        .execute(&mut self.conn)
+                        .await
+                        .map_err(|e| map_sqlx_err("silver_insert", e))?;
+                }
+                SearchDataset::Familia => {
+                    let mut qb = QueryBuilder::new(format!(
+                        "INSERT INTO `{silver_db}`.`search_familiares` \
+                         (`documento`, `documento_familiar`, `paterno_familiar`, `materno_familiar`, \
+                          `nombres_familiar`, `nacimiento_familiar`, `tipo_familiar`, `source_code`, \
+                          `batch_id`, `source_row_number`, `source_raw_id`, `record_hash`, `created_at`) "
+                    ));
+                    qb.push_values(sub, |mut b, rec| {
+                        if let SearchSilverRecord::Familia(p) = rec {
+                            let raw_id = raw_ids.get(&p.source_row).copied().unwrap_or(0);
+                            b.push_bind(&p.documento)
+                                .push_bind(&p.documento_familiar)
+                                .push_bind(&p.paterno_familiar)
+                                .push_bind(&p.materno_familiar)
+                                .push_bind(&p.nombres_familiar)
+                                .push_bind(&p.nacimiento_familiar)
+                                .push_bind(&p.tipo_familiar)
+                                .push_bind(&p.source_code)
+                                .push_bind(p.batch_id)
+                                .push_bind(p.source_row_number)
+                                .push_bind(raw_id)
+                                .push_bind(&p.record_hash)
+                                .push_bind(p.created_at);
+                        }
+                    });
+                    qb.build()
+                        .execute(&mut self.conn)
+                        .await
+                        .map_err(|e| map_sqlx_err("silver_insert", e))?;
+                }
+                SearchDataset::Vehiculos => {
+                    let mut qb = QueryBuilder::new(format!(
+                        "INSERT INTO `{silver_db}`.`search_vehiculos` \
+                         (`documento`, `nombre_completo_fuente`, `clase`, `anio_compra`, \
+                          `anio_fabricacion`, `marca`, `placa`, `placa_original`, \
+                          `numero_transferencias`, `source_code`, `batch_id`, `source_raw_id`, \
+                          `record_hash`, `created_at`) "
+                    ));
+                    qb.push_values(sub, |mut b, rec| {
+                        if let SearchSilverRecord::Vehiculo(p) = rec {
+                            let raw_id = raw_ids.get(&p.source_row).copied().unwrap_or(0);
+                            b.push_bind(&p.documento)
+                                .push_bind(&p.nombre_completo_fuente)
+                                .push_bind(&p.clase)
+                                .push_bind(p.anio_compra)
+                                .push_bind(p.anio_fabricacion)
+                                .push_bind(&p.marca)
+                                .push_bind(&p.placa)
+                                .push_bind(&p.placa_original)
+                                .push_bind(p.numero_transferencias)
+                                .push_bind(&p.source_code)
+                                .push_bind(p.batch_id)
+                                .push_bind(raw_id)
+                                .push_bind(&p.record_hash)
+                                .push_bind(p.created_at);
+                        }
+                    });
+                    qb.build()
+                        .execute(&mut self.conn)
+                        .await
+                        .map_err(|e| map_sqlx_err("silver_insert", e))?;
+                }
+                SearchDataset::Propiedades => {
+                    let mut qb = QueryBuilder::new(format!(
+                        "INSERT INTO `{silver_db}`.`search_propiedades` \
+                         (`documento`, `partida_registral`, `zona_registral`, `oficina`, \
+                          `source_code`, `batch_id`, `source_raw_id`, `record_hash`, `created_at`) "
+                    ));
+                    qb.push_values(sub, |mut b, rec| {
+                        if let SearchSilverRecord::Propiedad(p) = rec {
+                            let raw_id = raw_ids.get(&p.source_row).copied().unwrap_or(0);
+                            b.push_bind(&p.documento)
+                                .push_bind(&p.partida_registral)
+                                .push_bind(&p.zona_registral)
+                                .push_bind(&p.oficina)
+                                .push_bind(&p.source_code)
+                                .push_bind(p.batch_id)
+                                .push_bind(raw_id)
+                                .push_bind(&p.record_hash)
+                                .push_bind(p.created_at);
+                        }
+                    });
+                    qb.build()
+                        .execute(&mut self.conn)
+                        .await
+                        .map_err(|e| map_sqlx_err("silver_insert", e))?;
+                }
+                SearchDataset::SbsResumen => {
+                    let mut qb = QueryBuilder::new(format!(
+                        "INSERT INTO `{silver_db}`.`search_sbs_resumen` \
+                         (`documento`, `cod_sbs`, `fecha_reporte_sbs`, `cantidad_empresas`, \
+                          `calificacion_normal`, `calificacion_cpp`, `calificacion_deficiente`, \
+                          `calificacion_dudoso`, `calificacion_perdida`, `source_code`, `batch_id`, \
+                          `source_raw_id`, `record_hash`, `created_at`) "
+                    ));
+                    qb.push_values(sub, |mut b, rec| {
+                        if let SearchSilverRecord::SbsResumen(p) = rec {
+                            let raw_id = raw_ids.get(&p.source_row).copied().unwrap_or(0);
+                            b.push_bind(&p.documento)
+                                .push_bind(&p.cod_sbs)
+                                .push_bind(&p.fecha_reporte_sbs)
+                                .push_bind(p.cantidad_empresas)
+                                .push_bind(p.calificacion_normal)
+                                .push_bind(p.calificacion_cpp)
+                                .push_bind(p.calificacion_deficiente)
+                                .push_bind(p.calificacion_dudoso)
+                                .push_bind(p.calificacion_perdida)
+                                .push_bind(&p.source_code)
+                                .push_bind(p.batch_id)
+                                .push_bind(raw_id)
+                                .push_bind(&p.record_hash)
+                                .push_bind(p.created_at);
+                        }
+                    });
+                    qb.build()
+                        .execute(&mut self.conn)
+                        .await
+                        .map_err(|e| map_sqlx_err("silver_insert", e))?;
+                }
+                SearchDataset::SbsDetalle => {
+                    let mut qb = QueryBuilder::new(format!(
+                        "INSERT INTO `{silver_db}`.`search_sbs_detalle` \
+                         (`fecha_reporte_sbs`, `documento`, `cod_sbs`, `entidad`, `tipo_credito`, \
+                          `condicion`, `monto`, `dias_atraso`, `source_code`, `batch_id`, \
+                          `source_raw_id`, `record_hash`, `created_at`) "
+                    ));
+                    qb.push_values(sub, |mut b, rec| {
+                        if let SearchSilverRecord::SbsDetalle(p) = rec {
+                            let raw_id = raw_ids.get(&p.source_row).copied().unwrap_or(0);
+                            b.push_bind(&p.fecha_reporte_sbs)
+                                .push_bind(&p.documento)
+                                .push_bind(&p.cod_sbs)
+                                .push_bind(&p.entidad)
+                                .push_bind(&p.tipo_credito)
+                                .push_bind(&p.condicion)
+                                .push_bind(p.monto)
+                                .push_bind(p.dias_atraso)
+                                .push_bind(&p.source_code)
+                                .push_bind(p.batch_id)
+                                .push_bind(raw_id)
+                                .push_bind(&p.record_hash)
+                                .push_bind(p.created_at);
+                        }
+                    });
+                    qb.build()
+                        .execute(&mut self.conn)
+                        .await
+                        .map_err(|e| map_sqlx_err("silver_insert", e))?;
+                }
+                SearchDataset::LaboralEssalud => {
+                    let mut qb = QueryBuilder::new(format!(
+                        "INSERT INTO `{silver_db}`.`search_laboral_essalud` \
+                         (`documento`, `periodo`, `ruc`, `nombre_empresa`, `sueldo`, `situacion`, \
+                          `source_code`, `batch_id`, `source_raw_id`, `record_hash`, `created_at`) "
+                    ));
+                    qb.push_values(sub, |mut b, rec| {
+                        if let SearchSilverRecord::LaboralEssalud(p) = rec {
+                            let raw_id = raw_ids.get(&p.source_row).copied().unwrap_or(0);
+                            b.push_bind(&p.documento)
+                                .push_bind(&p.periodo)
+                                .push_bind(&p.ruc)
+                                .push_bind(&p.nombre_empresa)
+                                .push_bind(p.sueldo)
+                                .push_bind(&p.situacion)
+                                .push_bind(&p.source_code)
+                                .push_bind(p.batch_id)
+                                .push_bind(raw_id)
+                                .push_bind(&p.record_hash)
+                                .push_bind(p.created_at);
+                        }
+                    });
+                    qb.build()
+                        .execute(&mut self.conn)
+                        .await
+                        .map_err(|e| map_sqlx_err("silver_insert", e))?;
+                }
+            }
+            phys += 1;
+        }
+        Ok(phys)
     }
 
     pub async fn finish_search_with_errors(
@@ -656,13 +1047,28 @@ impl MySqlDatabase {
         batch: &BatchRecord,
         metrics: &mut SearchMetrics,
     ) -> Result<ProcessingStats, EtlError> {
+        self.preflight_search_recovery(batch, metrics).await
+    }
+
+    pub async fn preflight_search_recovery(
+        &mut self,
+        batch: &BatchRecord,
+        metrics: &mut SearchMetrics,
+    ) -> Result<ProcessingStats, EtlError> {
         let t0 = Instant::now();
+        let dataset_code = batch.dataset_code.as_deref().ok_or_else(|| {
+            EtlError::Publication(
+                "El batch SEARCH no tiene contexto de recuperación completo.".into(),
+            )
+        })?;
         let source_code = batch.source_code.as_deref().ok_or_else(|| {
             EtlError::Publication(
                 "El batch SEARCH no tiene contexto de recuperación completo.".into(),
             )
         })?;
-        let permission_col = permission_column_for_personas(batch)?;
+        let dataset = SearchDataset::from_code(dataset_code)?;
+        let permission_col = permission_column_for_search(batch)?;
+        let silver_table = dataset.silver_table();
 
         let row_sql = format!(
             "SELECT estado, filas_archivo, filas_duplicadas, rows_valid, rows_invalid, scope_count \
@@ -678,7 +1084,7 @@ impl MySqlDatabase {
                 EtlError::Publication("El estado actual del batch no permite recuperación.".into())
             })?;
 
-        let estado: String = persisted.try_get("estado").unwrap_or_default();
+        let estado = get_string_col(&persisted, "estado");
         if estado != "PROCESANDO" && estado != "ERROR" {
             return Err(EtlError::Publication(
                 "El estado actual del batch no permite recuperación.".into(),
@@ -698,14 +1104,14 @@ impl MySqlDatabase {
                     "SELECT COUNT(*) AS total FROM `{}`.`search_raw_row` WHERE dataset_code = ? AND source_code = ? AND batch_id = ?",
                     self.settings.bronze_database
                 ),
-                &[("PERSONAS", Some(source_code), Some(batch.batch_id))],
+                &[(dataset.code(), Some(source_code), Some(batch.batch_id))],
             )
             .await?;
 
         let silver_count = self
             .count_by_batch(
                 format!(
-                    "SELECT COUNT(*) AS total FROM `{}`.`search_personas` WHERE batch_id = ?",
+                    "SELECT COUNT(*) AS total FROM `{}`.`{silver_table}` WHERE batch_id = ?",
                     self.settings.silver_database
                 ),
                 batch.batch_id,
@@ -736,7 +1142,7 @@ impl MySqlDatabase {
             self.settings.control_database
         );
         let source_row = query(AssertSqlSafe(src_sql))
-            .bind("PERSONAS")
+            .bind(dataset.code())
             .bind(source_code)
             .fetch_optional(&mut self.conn)
             .await
@@ -792,15 +1198,31 @@ impl MySqlDatabase {
         recovery: bool,
         metrics: &mut SearchMetrics,
     ) -> Result<(), EtlError> {
+        self.publish_search_gold(batch, published_at, stats, recovery, metrics)
+            .await
+    }
+
+    pub async fn publish_search_gold(
+        &mut self,
+        batch: &BatchRecord,
+        published_at: NaiveDateTime,
+        stats: &ProcessingStats,
+        recovery: bool,
+        metrics: &mut SearchMetrics,
+    ) -> Result<(), EtlError> {
+        let dataset_code = batch.dataset_code.as_deref().ok_or_else(|| {
+            EtlError::Publication("El publicador SEARCH recibió un batch incompatible.".into())
+        })?;
         let source_code = batch.source_code.as_deref().ok_or_else(|| {
             EtlError::Publication("El publicador SEARCH recibió un batch incompatible.".into())
         })?;
         let refresh_mode = batch.refresh_mode.as_deref().ok_or_else(|| {
             EtlError::Publication("Modo de publicación SEARCH no soportado.".into())
         })?;
-        let _ = permission_column_for_personas(batch)?;
+        let dataset = SearchDataset::from_code(dataset_code)?;
+        let _ = permission_column_for_search(batch)?;
 
-        let lock_name = search_publication_lock_name("PERSONAS", source_code);
+        let lock_name = search_publication_lock_name(dataset.code(), source_code);
         let t_lock = Instant::now();
         self.acquire_advisory_lock(&lock_name).await?;
         metrics.record(
@@ -814,7 +1236,8 @@ impl MySqlDatabase {
         );
 
         let publish_res = self
-            .publish_personas_tx(
+            .publish_search_tx(
+                dataset,
                 batch,
                 source_code,
                 refresh_mode,
@@ -841,8 +1264,9 @@ impl MySqlDatabase {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn publish_personas_tx(
+    async fn publish_search_tx(
         &mut self,
+        dataset: SearchDataset,
         batch: &BatchRecord,
         source_code: &str,
         refresh_mode: &str,
@@ -851,11 +1275,17 @@ impl MySqlDatabase {
         recovery: bool,
         metrics: &mut SearchMetrics,
     ) -> Result<(), EtlError> {
+        let silver_table = dataset.silver_table();
+        let silver_id = dataset.silver_id_column();
+        let gold_table = dataset.gold_table();
+
         self.begin_transaction().await?;
         let outcome: Result<(), EtlError> = async {
             let t_val = Instant::now();
-            self.validate_active_search_source(batch, false).await?;
-            self.ensure_gold_source_compatible(source_code).await?;
+            self.validate_active_search_source(dataset, batch, false)
+                .await?;
+            self.ensure_gold_source_compatible(gold_table, source_code)
+                .await?;
             metrics.record(
                 "gold_source_validation",
                 t_val.elapsed().as_secs_f64(),
@@ -869,7 +1299,7 @@ impl MySqlDatabase {
             if refresh_mode == "SCOPE_REPLACE" {
                 let t_del = Instant::now();
                 let del_sql = format!(
-                    "DELETE gold FROM `{}`.`search_person_index` AS gold \
+                    "DELETE gold FROM `{}`.`{gold_table}` AS gold \
                      INNER JOIN `{}`.`import_scope_document` AS scope \
                          ON scope.documento = gold.documento \
                      WHERE scope.batch_id = ? AND gold.source_code = ?",
@@ -892,7 +1322,7 @@ impl MySqlDatabase {
                 );
 
                 let t_ins = Instant::now();
-                self.insert_gold_personas(batch.batch_id, published_at, false)
+                self.insert_gold_search(dataset, batch.batch_id, published_at, false)
                     .await?;
                 metrics.record(
                     "gold_insert",
@@ -905,7 +1335,7 @@ impl MySqlDatabase {
                 );
             } else if refresh_mode == "FULL_REPLACE" {
                 let t_ins = Instant::now();
-                self.insert_gold_personas(batch.batch_id, published_at, true)
+                self.insert_gold_search(dataset, batch.batch_id, published_at, true)
                     .await?;
                 metrics.record(
                     "gold_insert",
@@ -919,7 +1349,7 @@ impl MySqlDatabase {
 
                 let t_del = Instant::now();
                 let del_sql = format!(
-                    "DELETE FROM `{}`.`search_person_index` WHERE source_code = ? AND batch_id <> ?",
+                    "DELETE FROM `{}`.`{gold_table}` WHERE source_code = ? AND batch_id <> ?",
                     self.settings.gold_database
                 );
                 let del_res = query(AssertSqlSafe(del_sql))
@@ -937,18 +1367,31 @@ impl MySqlDatabase {
                     1,
                     false,
                 );
+            } else if refresh_mode == "UPSERT" {
+                let t_ins = Instant::now();
+                self.insert_gold_search(dataset, batch.batch_id, published_at, true)
+                    .await?;
+                metrics.record(
+                    "gold_insert",
+                    t_ins.elapsed().as_secs_f64(),
+                    stats.inserted_rows,
+                    1,
+                    0,
+                    1,
+                    false,
+                );
             } else {
                 return Err(EtlError::Publication(
                     "Modo de publicación SEARCH no soportado.".into(),
                 ));
             }
 
-            // 6-statement integrity validation (exact parity with Python)
+            // Integrity validation (exact parity with Python)
             let t_int = Instant::now();
             let silver_count = self
                 .count_by_batch(
                     format!(
-                        "SELECT COUNT(*) AS total FROM `{}`.`search_personas` WHERE batch_id = ?",
+                        "SELECT COUNT(*) AS total FROM `{}`.`{silver_table}` WHERE batch_id = ?",
                         self.settings.silver_database
                     ),
                     batch.batch_id,
@@ -960,7 +1403,7 @@ impl MySqlDatabase {
                         "SELECT COUNT(*) AS total FROM `{}`.`search_raw_row` WHERE dataset_code = ? AND source_code = ? AND batch_id = ?",
                         self.settings.bronze_database
                     ),
-                    &[("PERSONAS", Some(source_code), Some(batch.batch_id))],
+                    &[(dataset.code(), Some(source_code), Some(batch.batch_id))],
                 )
                 .await?;
             let scope_count = self
@@ -983,10 +1426,23 @@ impl MySqlDatabase {
                 ));
             }
 
+            let (silver_to_scope_pred, scope_to_silver_pred) =
+                if dataset.uses_ascii_scope_predicates() {
+                    (
+                        "scope.documento = (CONVERT(silver.documento USING utf8mb4) COLLATE utf8mb4_unicode_ci)",
+                        "silver.documento = (CONVERT(scope.documento USING ascii) COLLATE ascii_bin)",
+                    )
+                } else {
+                    (
+                        "scope.documento = silver.documento",
+                        "silver.documento = scope.documento",
+                    )
+                };
+
             let silver_without_scope_sql = format!(
-                "SELECT 1 AS found FROM `{}`.`search_personas` AS silver \
+                "SELECT 1 AS found FROM `{}`.`{silver_table}` AS silver \
                  LEFT JOIN `{}`.`import_scope_document` AS scope \
-                   ON scope.batch_id = silver.batch_id AND scope.documento = silver.documento \
+                   ON scope.batch_id = silver.batch_id AND {silver_to_scope_pred} \
                  WHERE silver.batch_id = ? AND scope.id IS NULL LIMIT 1",
                 self.settings.silver_database, self.settings.control_database
             );
@@ -997,19 +1453,45 @@ impl MySqlDatabase {
                 .map_err(|e| map_sqlx_err("integrity_validation", e))?
                 .is_some();
 
-            let scope_without_silver_sql = format!(
-                "SELECT 1 AS found FROM `{}`.`import_scope_document` AS scope \
-                 LEFT JOIN `{}`.`search_personas` AS silver \
-                   ON silver.batch_id = scope.batch_id AND silver.documento = scope.documento \
-                 WHERE scope.batch_id = ? AND silver.person_id IS NULL LIMIT 1",
-                self.settings.control_database, self.settings.silver_database
-            );
-            let scope_without_silver = query(AssertSqlSafe(scope_without_silver_sql))
-                .bind(batch.batch_id)
-                .fetch_optional(&mut self.conn)
-                .await
-                .map_err(|e| map_sqlx_err("integrity_validation", e))?
-                .is_some();
+            let scope_without_silver = if dataset.allows_scope_without_silver() {
+                false
+            } else {
+                // Keep the join on document and batch; MySQL may otherwise scan each batch per document.
+                let silver_index_hint = match dataset {
+                    SearchDataset::Familia => {
+                        " FORCE INDEX (idx_search_familiares_document_batch)"
+                    }
+                    SearchDataset::Vehiculos => {
+                        " FORCE INDEX (idx_search_vehiculos_document_batch)"
+                    }
+                    SearchDataset::Propiedades => {
+                        " FORCE INDEX (idx_search_propiedades_document_batch)"
+                    }
+                    SearchDataset::SbsResumen => {
+                        " FORCE INDEX (idx_sbs_summary_document)"
+                    }
+                    SearchDataset::SbsDetalle => {
+                        " FORCE INDEX (idx_sbs_detail_document_period)"
+                    }
+                    SearchDataset::LaboralEssalud => {
+                        " FORCE INDEX (idx_essalud_document_period)"
+                    }
+                    _ => "",
+                };
+                let scope_without_silver_sql = format!(
+                    "SELECT 1 AS found FROM `{}`.`import_scope_document` AS scope \
+                     LEFT JOIN `{}`.`{silver_table}` AS silver{silver_index_hint} \
+                       ON silver.batch_id = scope.batch_id AND {scope_to_silver_pred} \
+                     WHERE scope.batch_id = ? AND silver.{silver_id} IS NULL LIMIT 1",
+                    self.settings.control_database, self.settings.silver_database
+                );
+                query(AssertSqlSafe(scope_without_silver_sql))
+                    .bind(batch.batch_id)
+                    .fetch_optional(&mut self.conn)
+                    .await
+                    .map_err(|e| map_sqlx_err("integrity_validation", e))?
+                    .is_some()
+            };
 
             if silver_without_scope || scope_without_silver {
                 return Err(EtlError::Publication(
@@ -1018,7 +1500,7 @@ impl MySqlDatabase {
             }
 
             let pub_count_sql = format!(
-                "SELECT COUNT(*) AS total FROM `{}`.`search_person_index` WHERE source_code = ? AND batch_id = ?",
+                "SELECT COUNT(*) AS total FROM `{}`.`{gold_table}` WHERE source_code = ? AND batch_id = ?",
                 self.settings.gold_database
             );
             let pub_row = query(AssertSqlSafe(pub_count_sql))
@@ -1066,16 +1548,20 @@ impl MySqlDatabase {
             );
 
             let Some(locked_row) = locked else {
-                return Err(EtlError::Publication("El batch dejó de estar publicable.".into()));
+                return Err(EtlError::Publication(
+                    "El batch dejó de estar publicable.".into(),
+                ));
             };
-            let locked_estado: String = locked_row.try_get("estado").unwrap_or_default();
+            let locked_estado = get_string_col(&locked_row, "estado");
             let state_ok = if recovery {
                 locked_estado == "PROCESANDO" || locked_estado == "ERROR"
             } else {
                 locked_estado == "PROCESANDO"
             };
             if !state_ok {
-                return Err(EtlError::Publication("El batch dejó de estar publicable.".into()));
+                return Err(EtlError::Publication(
+                    "El batch dejó de estar publicable.".into(),
+                ));
             }
             let persisted_counters = (
                 get_u64_col(&locked_row, "filas_archivo"),
@@ -1096,7 +1582,8 @@ impl MySqlDatabase {
             }
 
             let t_src2 = Instant::now();
-            self.validate_active_search_source(batch, true).await?;
+            self.validate_active_search_source(dataset, batch, true)
+                .await?;
             metrics.record(
                 "gold_source_validation",
                 t_src2.elapsed().as_secs_f64(),
@@ -1174,43 +1661,227 @@ impl MySqlDatabase {
         outcome
     }
 
-    async fn insert_gold_personas(
+    async fn insert_gold_search(
         &mut self,
+        dataset: SearchDataset,
         batch_id: i64,
         published_at: NaiveDateTime,
         upsert: bool,
     ) -> Result<(), EtlError> {
-        let mut sql = format!(
-            "INSERT INTO `{}`.`search_person_index` \
-                (`documento`, `tipo_documento`, `nombre_completo`, `paterno`, `materno`, \
-                 `nombres`, `fecha_nacimiento`, `sexo`, `estado_civil`, `direccion_origen`, \
-                 `padre`, `madre`, `source_code`, `batch_id`, `updated_at`) \
-             SELECT documento, 'DNI', nombre_completo, paterno, materno, nombres, \
-                    fecha_nacimiento, sexo, estado_civil, direccion_origen, \
-                    padre, madre, source_code, batch_id, ? \
-             FROM `{}`.`search_personas` \
-             WHERE batch_id = ?",
-            self.settings.gold_database, self.settings.silver_database
-        );
+        let g = &self.settings.gold_database;
+        let s = &self.settings.silver_database;
+
+        let mut sql = match dataset {
+            SearchDataset::Personas => format!(
+                "INSERT INTO `{g}`.`search_person_index` \
+                    (`documento`, `tipo_documento`, `nombre_completo`, `paterno`, `materno`, \
+                     `nombres`, `fecha_nacimiento`, `sexo`, `estado_civil`, `direccion_origen`, \
+                     `padre`, `madre`, `source_code`, `batch_id`, `updated_at`) \
+                 SELECT documento, 'DNI', nombre_completo, paterno, materno, nombres, \
+                        fecha_nacimiento, sexo, estado_civil, direccion_origen, \
+                        padre, madre, source_code, batch_id, ? \
+                 FROM `{s}`.`search_personas` WHERE batch_id = ?"
+            ),
+            SearchDataset::Telefonos => format!(
+                "INSERT INTO `{g}`.`search_telefonos` \
+                    (`documento`, `telefono`, `operador`, `fecha_data`, `source_code`, \
+                     `batch_id`, `updated_at`) \
+                 SELECT documento, telefono, operador, fecha_data, source_code, batch_id, ? \
+                 FROM `{s}`.`search_telefonos` WHERE batch_id = ?"
+            ),
+            SearchDataset::Familia => format!(
+                "INSERT INTO `{g}`.`search_familiares` \
+                    (`documento`, `documento_familiar`, `paterno_familiar`, `materno_familiar`, \
+                     `nombres_familiar`, `nacimiento_familiar`, `tipo_familiar`, `record_hash`, \
+                     `source_code`, `batch_id`, `source_row_number`, `updated_at`) \
+                 SELECT documento, documento_familiar, paterno_familiar, materno_familiar, \
+                        nombres_familiar, nacimiento_familiar, tipo_familiar, record_hash, \
+                        source_code, batch_id, source_row_number, ? \
+                 FROM `{s}`.`search_familiares` WHERE batch_id = ?"
+            ),
+            SearchDataset::Correos => format!(
+                "INSERT INTO `{g}`.`search_correos` \
+                    (`documento`, `correo`, `correo_original`, `source_code`, `batch_id`, `updated_at`) \
+                 SELECT documento, correo, correo_original, source_code, batch_id, ? \
+                 FROM `{s}`.`search_correos` WHERE batch_id = ?"
+            ),
+            SearchDataset::Direcciones => format!(
+                "INSERT INTO `{g}`.`search_direcciones` \
+                    (`documento`, `direccion`, `departamento`, `provincia`, `distrito`, \
+                     `data_procedencia`, `procedencia_anio`, `record_hash`, `source_code`, \
+                     `batch_id`, `updated_at`) \
+                 SELECT documento, direccion, departamento, provincia, distrito, \
+                        data_procedencia, procedencia_anio, record_hash, source_code, \
+                        batch_id, ? \
+                 FROM `{s}`.`search_direcciones` WHERE batch_id = ?"
+            ),
+            SearchDataset::Vehiculos => format!(
+                "INSERT INTO `{g}`.`search_vehiculos` \
+                    (`documento`, `nombre_completo_fuente`, `clase`, `anio_compra`, \
+                     `anio_fabricacion`, `marca`, `placa`, `placa_original`, \
+                     `numero_transferencias`, `record_hash`, `source_code`, `batch_id`, `updated_at`) \
+                 SELECT documento, nombre_completo_fuente, clase, anio_compra, \
+                        anio_fabricacion, marca, placa, placa_original, \
+                        numero_transferencias, record_hash, source_code, batch_id, ? \
+                 FROM `{s}`.`search_vehiculos` WHERE batch_id = ?"
+            ),
+            SearchDataset::Propiedades => format!(
+                "INSERT INTO `{g}`.`search_propiedades` \
+                    (`documento`, `partida_registral`, `zona_registral`, `oficina`, \
+                     `record_hash`, `source_code`, `batch_id`, `updated_at`) \
+                 SELECT documento, partida_registral, zona_registral, oficina, \
+                        record_hash, source_code, batch_id, ? \
+                 FROM `{s}`.`search_propiedades` WHERE batch_id = ?"
+            ),
+            SearchDataset::SbsResumen => format!(
+                "INSERT INTO `{g}`.`search_sbs_resumen` \
+                    (`documento`, `cod_sbs`, `fecha_reporte_sbs`, `cantidad_empresas`, \
+                     `calificacion_normal`, `calificacion_cpp`, `calificacion_deficiente`, \
+                     `calificacion_dudoso`, `calificacion_perdida`, `source_code`, `batch_id`, `updated_at`) \
+                 SELECT documento, cod_sbs, fecha_reporte_sbs, cantidad_empresas, \
+                        calificacion_normal, calificacion_cpp, calificacion_deficiente, \
+                        calificacion_dudoso, calificacion_perdida, source_code, batch_id, ? \
+                 FROM `{s}`.`search_sbs_resumen` WHERE batch_id = ?"
+            ),
+            SearchDataset::SbsDetalle => format!(
+                "INSERT INTO `{g}`.`search_sbs_detalle` \
+                    (`fecha_reporte_sbs`, `documento`, `cod_sbs`, `entidad`, `tipo_credito`, \
+                     `condicion`, `monto`, `dias_atraso`, `record_hash`, `source_code`, `batch_id`, `updated_at`) \
+                 SELECT fecha_reporte_sbs, documento, cod_sbs, entidad, tipo_credito, \
+                        condicion, monto, dias_atraso, record_hash, source_code, batch_id, ? \
+                 FROM `{s}`.`search_sbs_detalle` WHERE batch_id = ?"
+            ),
+            SearchDataset::LaboralEssalud => format!(
+                "INSERT INTO `{g}`.`search_laboral_essalud` \
+                    (`documento`, `periodo`, `ruc`, `nombre_empresa`, `sueldo`, `situacion`, \
+                     `record_hash`, `source_code`, `batch_id`, `updated_at`) \
+                 SELECT documento, periodo, ruc, nombre_empresa, sueldo, situacion, \
+                        record_hash, source_code, batch_id, ? \
+                 FROM `{s}`.`search_laboral_essalud` WHERE batch_id = ?"
+            ),
+        };
+
         if upsert {
-            sql.push_str(
-                " ON DUPLICATE KEY UPDATE \
-                    tipo_documento = VALUES(tipo_documento), \
-                    nombre_completo = VALUES(nombre_completo), \
-                    paterno = VALUES(paterno), \
-                    materno = VALUES(materno), \
-                    nombres = VALUES(nombres), \
-                    fecha_nacimiento = VALUES(fecha_nacimiento), \
-                    sexo = VALUES(sexo), \
-                    estado_civil = VALUES(estado_civil), \
-                    direccion_origen = VALUES(direccion_origen), \
-                    padre = VALUES(padre), \
-                    madre = VALUES(madre), \
-                    source_code = VALUES(source_code), \
-                    batch_id = VALUES(batch_id), \
-                    updated_at = VALUES(updated_at)",
-            );
+            let update_clause = match dataset {
+                SearchDataset::Personas => {
+                    " ON DUPLICATE KEY UPDATE \
+                        tipo_documento = VALUES(tipo_documento), \
+                        nombre_completo = VALUES(nombre_completo), \
+                        paterno = VALUES(paterno), \
+                        materno = VALUES(materno), \
+                        nombres = VALUES(nombres), \
+                        fecha_nacimiento = VALUES(fecha_nacimiento), \
+                        sexo = VALUES(sexo), \
+                        estado_civil = VALUES(estado_civil), \
+                        direccion_origen = VALUES(direccion_origen), \
+                        padre = VALUES(padre), \
+                        madre = VALUES(madre), \
+                        source_code = VALUES(source_code), \
+                        batch_id = VALUES(batch_id), \
+                        updated_at = VALUES(updated_at)"
+                }
+                SearchDataset::Telefonos => {
+                    " ON DUPLICATE KEY UPDATE \
+                        operador = VALUES(operador), \
+                        fecha_data = VALUES(fecha_data), \
+                        source_code = VALUES(source_code), \
+                        batch_id = VALUES(batch_id), \
+                        updated_at = VALUES(updated_at)"
+                }
+                SearchDataset::Familia => {
+                    " ON DUPLICATE KEY UPDATE \
+                        documento = VALUES(documento), \
+                        documento_familiar = VALUES(documento_familiar), \
+                        paterno_familiar = VALUES(paterno_familiar), \
+                        materno_familiar = VALUES(materno_familiar), \
+                        nombres_familiar = VALUES(nombres_familiar), \
+                        nacimiento_familiar = VALUES(nacimiento_familiar), \
+                        tipo_familiar = VALUES(tipo_familiar), \
+                        record_hash = VALUES(record_hash), \
+                        updated_at = VALUES(updated_at)"
+                }
+                SearchDataset::Correos => {
+                    " ON DUPLICATE KEY UPDATE \
+                        correo_original = VALUES(correo_original), \
+                        source_code = VALUES(source_code), \
+                        batch_id = VALUES(batch_id), \
+                        updated_at = VALUES(updated_at)"
+                }
+                SearchDataset::Direcciones => {
+                    " ON DUPLICATE KEY UPDATE \
+                        direccion = VALUES(direccion), \
+                        departamento = VALUES(departamento), \
+                        provincia = VALUES(provincia), \
+                        distrito = VALUES(distrito), \
+                        data_procedencia = VALUES(data_procedencia), \
+                        procedencia_anio = VALUES(procedencia_anio), \
+                        source_code = VALUES(source_code), \
+                        batch_id = VALUES(batch_id), \
+                        updated_at = VALUES(updated_at)"
+                }
+                SearchDataset::Vehiculos => {
+                    " ON DUPLICATE KEY UPDATE \
+                        nombre_completo_fuente = VALUES(nombre_completo_fuente), \
+                        clase = VALUES(clase), \
+                        anio_compra = VALUES(anio_compra), \
+                        anio_fabricacion = VALUES(anio_fabricacion), \
+                        marca = VALUES(marca), \
+                        placa = VALUES(placa), \
+                        placa_original = VALUES(placa_original), \
+                        numero_transferencias = VALUES(numero_transferencias), \
+                        source_code = VALUES(source_code), \
+                        batch_id = VALUES(batch_id), \
+                        updated_at = VALUES(updated_at)"
+                }
+                SearchDataset::Propiedades => {
+                    " ON DUPLICATE KEY UPDATE \
+                        partida_registral = VALUES(partida_registral), \
+                        zona_registral = VALUES(zona_registral), \
+                        oficina = VALUES(oficina), \
+                        source_code = VALUES(source_code), \
+                        batch_id = VALUES(batch_id), \
+                        updated_at = VALUES(updated_at)"
+                }
+                SearchDataset::SbsResumen => {
+                    " ON DUPLICATE KEY UPDATE \
+                        cantidad_empresas = VALUES(cantidad_empresas), \
+                        calificacion_normal = VALUES(calificacion_normal), \
+                        calificacion_cpp = VALUES(calificacion_cpp), \
+                        calificacion_deficiente = VALUES(calificacion_deficiente), \
+                        calificacion_dudoso = VALUES(calificacion_dudoso), \
+                        calificacion_perdida = VALUES(calificacion_perdida), \
+                        source_code = VALUES(source_code), \
+                        batch_id = VALUES(batch_id), \
+                        updated_at = VALUES(updated_at)"
+                }
+                SearchDataset::SbsDetalle => {
+                    " ON DUPLICATE KEY UPDATE \
+                        fecha_reporte_sbs = VALUES(fecha_reporte_sbs), \
+                        cod_sbs = VALUES(cod_sbs), \
+                        entidad = VALUES(entidad), \
+                        tipo_credito = VALUES(tipo_credito), \
+                        condicion = VALUES(condicion), \
+                        monto = VALUES(monto), \
+                        dias_atraso = VALUES(dias_atraso), \
+                        source_code = VALUES(source_code), \
+                        batch_id = VALUES(batch_id), \
+                        updated_at = VALUES(updated_at)"
+                }
+                SearchDataset::LaboralEssalud => {
+                    " ON DUPLICATE KEY UPDATE \
+                        periodo = VALUES(periodo), \
+                        ruc = VALUES(ruc), \
+                        nombre_empresa = VALUES(nombre_empresa), \
+                        sueldo = VALUES(sueldo), \
+                        situacion = VALUES(situacion), \
+                        source_code = VALUES(source_code), \
+                        batch_id = VALUES(batch_id), \
+                        updated_at = VALUES(updated_at)"
+                }
+            };
+            sql.push_str(update_clause);
         }
+
         query(AssertSqlSafe(sql))
             .bind(published_at)
             .bind(batch_id)
@@ -1222,6 +1893,7 @@ impl MySqlDatabase {
 
     async fn validate_active_search_source(
         &mut self,
+        dataset: SearchDataset,
         batch: &BatchRecord,
         lock: bool,
     ) -> Result<(), EtlError> {
@@ -1240,7 +1912,7 @@ impl MySqlDatabase {
             self.settings.control_database
         );
         let rows = query(AssertSqlSafe(sql))
-            .bind("PERSONAS")
+            .bind(dataset.code())
             .fetch_all(&mut self.conn)
             .await
             .map_err(|e| map_sqlx_err("gold_source_validation", e))?;
@@ -1251,7 +1923,7 @@ impl MySqlDatabase {
                 "SEARCH Gold exige exactamente una fuente activa y autorizada.".into(),
             ));
         }
-        let perm_col = permission_column_for_personas(batch)?;
+        let perm_col = permission_column_for_search(batch)?;
         if get_u64_col(&rows[0], perm_col) != 1 {
             return Err(EtlError::Publication(
                 "El modo del batch SEARCH dejó de estar autorizado para la fuente.".into(),
@@ -1260,9 +1932,13 @@ impl MySqlDatabase {
         Ok(())
     }
 
-    async fn ensure_gold_source_compatible(&mut self, source_code: &str) -> Result<(), EtlError> {
+    async fn ensure_gold_source_compatible(
+        &mut self,
+        gold_table: &str,
+        source_code: &str,
+    ) -> Result<(), EtlError> {
         let sql = format!(
-            "SELECT 1 AS found FROM `{}`.`search_person_index` WHERE source_code <> ? LIMIT 1",
+            "SELECT 1 AS found FROM `{}`.`{gold_table}` WHERE source_code <> ? LIMIT 1",
             self.settings.gold_database
         );
         let found = query(AssertSqlSafe(sql))
