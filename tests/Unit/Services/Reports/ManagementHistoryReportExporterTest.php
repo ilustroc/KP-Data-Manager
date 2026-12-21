@@ -41,6 +41,7 @@ class ManagementHistoryReportExporterTest extends TestCase
                 'monto' => 150.75,
                 'notas' => 'Nota sintética',
                 'peso' => 1,
+                'dia' => 'Viernes',
             ];
         })();
 
@@ -54,16 +55,17 @@ class ManagementHistoryReportExporterTest extends TestCase
             [$sheetName, $header, $data] = $this->readWorkbook($export->path);
             $this->assertSame('Gestiones', $sheetName);
             $this->assertSame(ManagementHistoryReportExporter::HEADERS, $header);
-            $this->assertCount(15, $header);
+            $this->assertCount(16, $header);
             $this->assertSame('00001234', $data[2]);
             $this->assertSame('934043966', $data[3]);
             $this->assertSame(45, $data[10]);
             $this->assertSame(150.75, $data[12]);
             $this->assertSame(1, $data[14]);
+            $this->assertSame('Viernes', $data[15]);
 
             $sheetXml = $this->zipEntry($export->path, 'xl/worksheets/sheet1.xml');
             $stylesXml = $this->zipEntry($export->path, 'xl/styles.xml');
-            $this->assertStringContainsString('<autoFilter ref="A1:O2"', $sheetXml);
+            $this->assertStringContainsString('<autoFilter ref="A1:P2"', $sheetXml);
             $this->assertStringContainsString('ySplit="1"', $sheetXml);
             $this->assertMatchesRegularExpression('/<c r="C2"[^>]*t="inlineStr"/', $sheetXml);
             $this->assertMatchesRegularExpression('/<c r="D2"[^>]*t="inlineStr"/', $sheetXml);

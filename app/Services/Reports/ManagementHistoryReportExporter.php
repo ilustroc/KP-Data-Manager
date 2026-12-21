@@ -30,9 +30,10 @@ class ManagementHistoryReportExporter
         'Monto',
         'Notas',
         'Peso',
+        'Día',
     ];
 
-    private const COLUMN_WIDTHS = [18, 35, 15, 15, 25, 15, 30, 30, 35, 20, 12, 10, 15, 60, 8];
+    private const COLUMN_WIDTHS = [18, 35, 15, 15, 25, 15, 30, 30, 35, 20, 12, 10, 15, 60, 8, 14];
 
     /**
      * @param  iterable<array<string, mixed>>  $rows
@@ -81,7 +82,7 @@ class ManagementHistoryReportExporter
                 $recordCount++;
             }
 
-            $sheet->setAutoFilter(new AutoFilter(0, 1, 14, max(1, $recordCount + 1)));
+            $sheet->setAutoFilter(new AutoFilter(0, 1, 15, max(1, $recordCount + 1)));
             $writer->close();
             $isOpen = false;
 
@@ -165,6 +166,7 @@ class ManagementHistoryReportExporter
             $row['monto'],
             $row['notas'],
             $row['peso'],
+            $row['dia'],
         ];
     }
 
